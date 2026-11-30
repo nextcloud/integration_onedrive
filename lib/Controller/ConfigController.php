@@ -186,11 +186,13 @@ class ConfigController extends Controller {
 
 				$this->config->setUserValue($this->userId, Application::APP_ID, 'user_id', $result['user_id'] ?? '');
 				$info = $this->onedriveAPIService->request($this->userId, 'me');
-				$this->config->setUserValue($this->userId, Application::APP_ID, 'user_name', $info['displayName'] ?? '??');
+				/** @psalm-suppress InvalidArrayOffset the declared shape of request() does not cover decoded JSON keys */
+				$userName = $info['displayName'] ?? '??';
+				$this->config->setUserValue($this->userId, Application::APP_ID, 'user_name', $userName);
 				$usePopup = $this->appConfig->getAppValueString('use_popup', '0', lazy: true) === '1';
 				if ($usePopup) {
 					return new RedirectResponse(
-						$this->urlGenerator->linkToRoute(Application::APP_ID . '.config.popupSuccessPage', ['username' => $info['displayName'] ?? '??'])
+						$this->urlGenerator->linkToRoute(Application::APP_ID . '.config.popupSuccessPage', ['username' => $userName])
 					);
 				} else {
 					return new RedirectResponse(
