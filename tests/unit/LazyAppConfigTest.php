@@ -239,6 +239,42 @@ class LazyAppConfigTest extends TestCase {
 		$this->assertSame('settings.PersonalSettings.index?onedriveToken=success', $response->getRedirectURL());
 	}
 
+	public static function meAnswers(): array {
+		return [
+			'display name' => [['displayName' => 'Jane'], 'Jane'],
+			'error' => [['error' => 'Bad credentials'], '??'],
+		];
+	}
+
+	#[DataProvider('meAnswers')]
+	public function testTheOAuthRedirectStoresAndShowsTheDisplayName(array $meAnswer, string $expectedName): void {
+		$this->appValues = ['client_id' => 'the-id', 'client_secret' => 'encrypted:the-secret', 'use_popup' => '1'];
+		$apiService = $this->createMock(OnedriveAPIService::class);
+		$apiService->method('requestOAuthAccessToken')->willReturn(['access_token' => 'access', 'refresh_token' => 'refresh']);
+		$apiService->method('request')->with('user1', 'me')->willReturn($meAnswer);
+		$this->mocks[OnedriveAPIService::class] = $apiService;
+		$storedUserValues = [];
+		$this->mocks[IConfig::class]->method('setUserValue')->willReturnCallback(
+			function (string $userId, string $appName, string $key, string $value) use (&$storedUserValues): void {
+				$storedUserValues[$key] = $value;
+			}
+		);
+		$routeParams = [];
+		$urlGenerator = $this->createMock(IURLGenerator::class);
+		$urlGenerator->method('linkToRoute')->willReturnCallback(
+			function (string $route, array $params = []) use (&$routeParams): string {
+				$routeParams[$route] = $params;
+				return $route;
+			}
+		);
+		$this->mocks[IURLGenerator::class] = $urlGenerator;
+
+		$this->instantiateConfigController()->oauthRedirect('the-code');
+
+		$this->assertSame($expectedName, $storedUserValues['user_name'] ?? null);
+		$this->assertSame(['username' => $expectedName], $routeParams['integration_onedrive.config.popupSuccessPage'] ?? null);
+	}
+
 	public function testTheAdminConfigIsStoredLazily(): void {
 		$response = $this->instantiateConfigController()->setAdminConfig(['use_popup' => '1']);
 
