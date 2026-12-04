@@ -6,7 +6,7 @@ OC.L10N.register(
     "Error during OAuth exchanges" : "Fehler beim OAuth-Austausch",
     "OneDrive" : "OneDrive",
     "_%n file was already there._::_%n files were already there._" : ["%n Datei war bereits vorhanden","%n Dateien waren bereits vorhanden."],
-    "_%n file could not be downloaded, check the server logs for details._::_%n files could not be downloaded, check the server logs for details._" : ["%n  Datei konnte nicht heruntergeladen werden. Weitere Einzelheiten in den Serverprotokollen.","%n Dateien konnten nicht heruntergeladen werden. Weitere Einzelheiten in den Serverprotokollen."],
+    "_%n file could not be downloaded, check the server logs for details._::_%n files could not be downloaded, check the server logs for details._" : ["%n Datei konnte nicht heruntergeladen werden. Weitere Einzelheiten in den Serverprotokollen.","%n Dateien konnten nicht heruntergeladen werden. Weitere Einzelheiten in den Serverprotokollen."],
     "_%n file was imported from OneDrive storage._::_%n files were imported from OneDrive storage._" : ["%n Datei wurden vom OneDrive-Speicher importiert.","%n Dateien wurden vom OneDrive-Speicher importiert."],
     "Could not download: %1$s, and %2$s more" : "Nicht heruntergeladen werden konnten: %1$s, und %2$s weitere",
     "Could not download: %s" : "Nicht heruntergeladen werden konnte: %s",
