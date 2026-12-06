@@ -72,6 +72,6 @@ OC.L10N.register(
     "Import Contacts in Nextcloud" : "Importér kontakter i Nextcloud",
     "Calendars" : "Kalendere",
     "Import calendar" : "Importér kalender",
-    "_{amount} file imported ({formImported}) ({progress}%)_::_{amount} files imported ({formImported}) ({progress}%)_" : ["{amount} fil importeret ({formImported}) ({progress} %)","{amount} filer importeret ({formImported}) ({progress} %)"]
+    "_{amount} file imported ({formImported}) ({progress}%)_::_{amount} files imported ({formImported}) ({progress}%)_" : ["{amount} fil importeret ({formImported}) ({progress}%)","{amount} filer importeret ({formImported}) ({progress}%)"]
 },
 "nplurals=2; plural=(n != 1);");
