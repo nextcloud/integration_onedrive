@@ -24,6 +24,18 @@ A single run of the file import job downloads 500 MB before it lets the next run
 occ config:app:set integration_onedrive import_batch_size --value 100000000 --lazy
 ```
 
+### Audit log
+
+When the **admin_audit** app is enabled, the app writes these actions to the audit log. On Nextcloud 36 and later, the operation is in the `data.operation` field of the entry.
+
+| Operation | Written when |
+|---|---|
+| `integration_onedrive.account.connected` | A user connected a OneDrive account with the "Connect to OneDrive" button in the "Data migration" personal settings section. |
+| `integration_onedrive.account.disconnected` | A user disconnected their OneDrive account. |
+| `integration_onedrive.admin_config.updated` | An admin changed a setting in the "Connected accounts" admin section. The value is written for "Use a popup to authenticate". For the client ID and the client secret, only the name of the setting is written. |
+
+The app never writes tokens or secrets to the audit log. admin_audit itself writes every `occ` command with its arguments, so the client secret given to `occ integration_onedrive:setup` and the tokens given to `occ integration_onedrive:setup-user` do end up in the audit log.
+
 ## **🛠️ State of maintenance**
 
 While there are many things that could be done to further improve this app, the app is currently maintained with **limited effort**. This means:

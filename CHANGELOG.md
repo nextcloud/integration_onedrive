@@ -10,6 +10,10 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Write connected and disconnected OneDrive accounts and changed admin settings to the admin audit log
+
 ### Changed
 
 - Load the app config values only when the app needs them, they were loaded on every request of the instance

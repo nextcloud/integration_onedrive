@@ -278,7 +278,9 @@ class LazyAppConfigTest extends TestCase {
 	public function testTheAdminConfigIsStoredLazily(): void {
 		$response = $this->instantiateConfigController()->setAdminConfig(['use_popup' => '1']);
 
+		// the stored value is read first, lazily too, to see whether it changed
 		$this->assertSame([
+			['get', 'use_popup', true],
 			['set', 'use_popup', '1', true],
 		], $this->appConfigCalls);
 		$this->assertSame(Http::STATUS_OK, $response->getStatus());
@@ -287,8 +289,11 @@ class LazyAppConfigTest extends TestCase {
 	public function testTheClientCredentialsAreStoredLazilyAndTheSecretEncrypted(): void {
 		$response = $this->instantiateConfigController()->setSensitiveAdminConfig(['client_id' => 'the-id', 'client_secret' => 'the-secret']);
 
+		// each stored value is read first, lazily too, to see whether it changed
 		$this->assertSame([
+			['get', 'client_id', true],
 			['set', 'client_id', 'the-id', true],
+			['get', 'client_secret', true],
 			['set', 'client_secret', 'encrypted:the-secret', true],
 		], $this->appConfigCalls);
 		$this->assertSame(Http::STATUS_OK, $response->getStatus());
