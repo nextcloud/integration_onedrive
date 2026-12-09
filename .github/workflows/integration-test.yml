@@ -31,7 +31,7 @@ jobs:
         include:
           # the oldest supported Nextcloud still runs on our minimum php version
           - php-versions: '8.2'
-            server-versions: 'stable33'
+            server-versions: 'stable34'
           # Nextcloud 35 requires php 8.3 or later
           - php-versions: '8.3'
             server-versions: 'master'
@@ -159,7 +159,7 @@ jobs:
       matrix:
         include:
           - php-versions: '8.2'
-            server-versions: 'stable33'
+            server-versions: 'stable34'
           - php-versions: '8.3'
             server-versions: 'master'
 
