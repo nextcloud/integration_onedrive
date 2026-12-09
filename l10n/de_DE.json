@@ -33,7 +33,7 @@
     "Client ID of your OneDrive application" : "Client-ID Ihrer OneDrive-Anwendung",
     "Client secret" : "Geheime Zeichenkette des Clients",
     "Client secret of your OneDrive application" : "Geheime Zeichenkette des Clients Ihrer OneDrive-Anwendung",
-    "Use a popup to authenticate" : "Pop-up zur Authentifizierung verwenden",
+    "Use a popup to authenticate" : "Pop-Up zur Authentifizierung verwenden",
     "Import job is currently running" : "Der Import läuft noch",
     "Import job is scheduled" : "Import ist geplant",
     "Last Onedrive import job at {date}" : "Letzter Onedrive-Importauftrag am {date}",
