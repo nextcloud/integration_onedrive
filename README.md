@@ -34,7 +34,14 @@ When the **admin_audit** app is enabled, the app writes these actions to the aud
 | `integration_onedrive.account.disconnected` | A user disconnected their OneDrive account. |
 | `integration_onedrive.admin_config.updated` | An admin changed a setting in the "Connected accounts" admin section. The value is written for "Use a popup to authenticate". For the client ID and the client secret, only the name of the setting is written. |
 
-The app never writes tokens or secrets to the audit log. admin_audit itself writes every `occ` command with its arguments, so the client secret given to `occ integration_onedrive:setup` and the tokens given to `occ integration_onedrive:setup-user` do end up in the audit log.
+The app never writes tokens or secrets to the audit log. admin_audit itself writes every `occ` command with its arguments, so the `occ` commands of the app read the client secret and the tokens from the environment or ask for them:
+
+```
+ONEDRIVE_CLIENT_SECRET=... occ integration_onedrive:setup <client id> --secret-from-env
+ONEDRIVE_REFRESH_TOKEN=... ONEDRIVE_ACCESS_TOKEN=... occ integration_onedrive:setup-user <user id> <account name> --tokens-from-env
+```
+
+Without the option, the command asks for them, with hidden input on a terminal. Giving them as arguments, as before, still works, but writes them to the audit log.
 
 ## **🛠️ State of maintenance**
 

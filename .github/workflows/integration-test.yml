@@ -86,11 +86,13 @@ jobs:
         env:
           ONEDRIVE_CONFIG: ${{ secrets.ONEDRIVE_CONFIG }}
           OAUTH_CLIENT_ID: ${{ secrets.OAUTH_CLIENT_ID }}
-          OAUTH_CLIENT_SECRET: ${{ secrets.OAUTH_CLIENT_SECRET }}
+          ONEDRIVE_CLIENT_SECRET: ${{ secrets.OAUTH_CLIENT_SECRET }}
         run: |
           printenv ONEDRIVE_CONFIG > config.json
-          php occ integration_onedrive:setup "$OAUTH_CLIENT_ID" "$OAUTH_CLIENT_SECRET"
-          php occ integration_onedrive:setup-user admin "$(jq -r '.user_name' config.json)" "$(jq -r '.refresh_token' config.json)" "$(jq -r '.access_token' config.json)"
+          # the secret and the tokens come from the environment, an occ argument would be in the audit log
+          php occ integration_onedrive:setup "$OAUTH_CLIENT_ID" --secret-from-env
+          ONEDRIVE_REFRESH_TOKEN="$(jq -r '.refresh_token' config.json)" ONEDRIVE_ACCESS_TOKEN="$(jq -r '.access_token' config.json)" \
+            php occ integration_onedrive:setup-user admin "$(jq -r '.user_name' config.json)" --tokens-from-env
           rm -f config.json
           php occ integration_onedrive:start-import admin
           # The drive behind the secrets holds more than 500 MB, so a full import takes several
@@ -239,8 +241,9 @@ jobs:
       - name: Point the app at the stub
         working-directory: server/
         run: |
-          php occ ${{ env.APP_NAME }}:setup stub-client stub-secret
-          php occ ${{ env.APP_NAME }}:setup-user admin stub-user stub-refresh-token stub-access-token
+          ONEDRIVE_CLIENT_SECRET=stub-secret php occ ${{ env.APP_NAME }}:setup stub-client --secret-from-env
+          ONEDRIVE_REFRESH_TOKEN=stub-refresh-token ONEDRIVE_ACCESS_TOKEN=stub-access-token \
+            php occ ${{ env.APP_NAME }}:setup-user admin stub-user --tokens-from-env
           # setup-user expires the token on purpose so that it gets refreshed; the stub has no token
           # endpoint, so keep the one it stored valid
           php occ user:setting admin ${{ env.APP_NAME }} token_expires_at "$(( $(date +%s) + 86400 ))"
