@@ -21,6 +21,10 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 - Downgrade brick/math from 0.18 to 0.12, Nextcloud's WebAuthn libraries allow it up to 0.12 only and the app's copy is loaded in place of Nextcloud's own
 - `occ integration_onedrive:setup` and `occ integration_onedrive:setup-user` read the client secret and the tokens from the environment (`--secret-from-env`, `--tokens-from-env`) or ask for them, because admin_audit writes the arguments of every occ command to the audit log. Giving them as arguments still works, with a warning
 
+### Removed
+
+- Nextcloud 33 support
+
 ## 3.6.0 - 2026-10-05
 
 ### Added
