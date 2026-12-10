@@ -13,6 +13,8 @@ use Exception;
 use Generator;
 use OCA\DAV\CalDAV\CalDavBackend;
 use OCA\Onedrive\AppInfo\Application;
+use OCA\Onedrive\AuditLog\AuditLogger;
+use OCA\Onedrive\AuditLog\Operation;
 use OCP\IL10N;
 use Psr\Log\LoggerInterface;
 use Sabre\DAV\Exception\BadRequest;
@@ -34,7 +36,9 @@ class OnedriveCalendarAPIService {
 		IL10N $l10n,
 		CalDavBackend $caldavBackend,
 		OnedriveColorService $colorService,
-		OnedriveAPIService $onedriveApiService) {
+		OnedriveAPIService $onedriveApiService,
+		private AuditLogger $auditLogger,
+	) {
 		$this->logger = $logger;
 		$this->l10n = $l10n;
 		$this->caldavBackend = $caldavBackend;
@@ -311,6 +315,10 @@ class OnedriveCalendarAPIService {
 		if (isset($eventGeneratorReturn['error'])) {
 			return $eventGeneratorReturn;
 		}
+		$this->auditLogger->log(Operation::CalendarImported, 'OneDrive calendar of user %s was imported into %s', [
+			'user_id' => $userId,
+			'calendar_name' => $newCalName,
+		]);
 		return [
 			'nbAdded' => $nbAdded,
 			'calName' => $newCalName,
