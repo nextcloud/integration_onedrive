@@ -29,7 +29,7 @@ OC.L10N.register(
     "Make sure you set the \"Redirect URI\" to" : "Stelle sicher, dass die \"Weiterleitungs-URI\" gesetzt ist auf",
     "Give the \"Contacts.Read\", \"Calendars.Read\", \"MailboxSettings.Read\", \"Files.Read\" and \"User.Read\" API permission to your app." : "Erteile deiner App die API-Berechtigungen \"Contacts.Read\", \"Calendars.Read\", \"MailboxSettings.Read\", \"Files.Read\" und \"User.Read\".",
     "Create a client secret in \"Certificates & secrets\"." : "Erstelle unter \"Zertifikate & Geheimnisse\" ein Client-Secret.",
-    "Put the OAuth app \"Client ID\" and \"Client secret\" below." : "Gib unten die OAuth-App \"Client ID\" und \"Client secret\" ein.",
+    "Put the OAuth app \"Client ID\" and \"Client secret\" below." : "Unten die \"Client-ID\" und die \"Geheime Zeichenkette des Clients\" der OAuth-App eingeben.",
     "Your Nextcloud users will then see a \"Connect to OneDrive\" button in their personal settings." : "Die Benutzer deiner Nextcloud sehen dann in ihren persönlichen Einstellungen einen \"Mit OneDrive verbinden\"-Button.",
     "Client ID" : "Client-ID",
     "Client ID of your OneDrive application" : "Client-ID deiner OneDrive-Anwendung",
