@@ -21,12 +21,14 @@ class AuditLogger {
 	}
 
 	/**
-	 * The operation is only passed on to servers whose CriticalActionPerformedEvent supports it
+	 * The operation is only passed on to servers whose CriticalActionPerformedEvent supports it.
+	 * Null parameters are written as empty strings.
 	 *
 	 * @param string $message format string with a %s placeholder for each of the first parameters
 	 * @param array<string, mixed> $parameters named values for the placeholders of $message, in order, optionally followed by more context
 	 */
 	public function log(Operation $operation, string $message, array $parameters = []): void {
+		$parameters = array_map(static fn (mixed $value): mixed => $value ?? '', $parameters);
 		// the logger replaces {placeholders} in the message and admin_audit formats it again, so values are escaped here (as in AppAPI)
 		$values = array_map(static fn (mixed $value): mixed => is_string($value) ? strtr($value, ['{' => '(', '}' => ')']) : $value, array_values($parameters));
 		$message = str_replace('%', '%%', vsprintf($message, $values));

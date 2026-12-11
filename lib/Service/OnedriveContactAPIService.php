@@ -11,6 +11,8 @@ use DateTime;
 use Exception;
 use OCA\DAV\CardDAV\CardDavBackend;
 use OCA\Onedrive\AppInfo\Application;
+use OCA\Onedrive\AuditLog\AuditLogger;
+use OCA\Onedrive\AuditLog\Operation;
 use OCP\Contacts\IManager as IContactManager;
 use Psr\Log\LoggerInterface;
 use Sabre\DAV\Exception\BadRequest;
@@ -51,11 +53,14 @@ class OnedriveContactAPIService {
 	/**
 	 * Service to make requests to Onedrive v3 (JSON) API
 	 */
-	public function __construct(string $appName,
+	public function __construct(
+		string $appName,
 		LoggerInterface $logger,
 		IContactManager $contactsManager,
 		CardDavBackend $cdBackend,
-		OnedriveAPIService $onedriveApiService) {
+		OnedriveAPIService $onedriveApiService,
+		private AuditLogger $auditLogger,
+	) {
 		$this->logger = $logger;
 		$this->contactsManager = $contactsManager;
 		$this->cdBackend = $cdBackend;
@@ -151,6 +156,7 @@ class OnedriveContactAPIService {
 		$topFolderContacts = $this->getContactsInTopFolder($userId);
 		$topFolderName = 'Outlook contacts';
 		$importResult = $this->importFolder($userId, $topFolderName, $topFolderContacts);
+		$addressBooks = [$this->addressBookName($topFolderName)];
 		$nbAdded += $importResult['nbAdded'] ?? 0;
 		$nbUpdated += $importResult['nbUpdated'] ?? 0;
 		$nbSkipped += $importResult['nbSkipped'] ?? 0;
@@ -170,6 +176,7 @@ class OnedriveContactAPIService {
 			foreach ($result['value'] as $folder) {
 				if (isset($folder['displayName'], $folder['contacts']) && is_array($folder['contacts'])) {
 					$importResult = $this->importFolder($userId, $folder['displayName'], $folder['contacts']);
+					$addressBooks[] = $this->addressBookName($folder['displayName']);
 					$nbAdded += $importResult['nbAdded'] ?? 0;
 					$nbUpdated += $importResult['nbUpdated'] ?? 0;
 					$nbSkipped += $importResult['nbSkipped'] ?? 0;
@@ -182,6 +189,10 @@ class OnedriveContactAPIService {
 				$params['$skip'] = preg_replace('/.*\$skip=/', '', $result['@odata.nextLink']);
 			}
 		} while (isset($result['@odata.nextLink']) && $result['@odata.nextLink']);
+		$this->auditLogger->log(Operation::ContactsImported, 'OneDrive contacts of user %s were imported into %s', [
+			'user_id' => $userId,
+			'address_books' => implode(', ', array_unique($addressBooks)),
+		]);
 		return [
 			'nbAdded' => $nbAdded,
 			'nbUpdated' => $nbUpdated,
@@ -205,7 +216,7 @@ class OnedriveContactAPIService {
 		$nbFailed = 0;
 		$key = 0;
 		$addressBooks = $this->contactsManager->getUserAddressBooks();
-		$folderNameInNC = $folderName . ' (Microsoft calendar)';
+		$folderNameInNC = $this->addressBookName($folderName);
 		foreach ($addressBooks as $ab) {
 			if ($ab->getDisplayName() === $folderNameInNC) {
 				$key = intval($ab->getKey());
@@ -236,6 +247,13 @@ class OnedriveContactAPIService {
 			'nbSkipped' => $nbSkipped,
 			'nbFailed' => $nbFailed,
 		];
+	}
+
+	/**
+	 * @return string the name and URI of the address book the contacts of an Outlook folder are imported into
+	 */
+	private function addressBookName(string $folderName): string {
+		return $folderName . ' (Microsoft calendar)';
 	}
 
 	/**
