@@ -12,6 +12,7 @@
     "Put the OAuth app \"Client ID\" and \"Client secret\" below." : "Zet de OAuth app \"Client ID\" en \"Client secret\" hieronder.",
     "Client ID" : "Client ID",
     "Client secret" : "Client secret",
+    "Use a popup to authenticate" : "Een pop-upvenster gebruiken om in te loggen",
     "Starting importing files in {targetPath} directory" : "Beginnen met importeren bestanden in {targetPath} directory",
     "Failed to get calendar list" : "Kalenderlijst ophalen mislukt",
     "Failed to get address book list" : "Adresboekentlijst ophalen mislukt",
