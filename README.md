@@ -33,6 +33,9 @@ When the **admin_audit** app is enabled, the app writes these actions to the aud
 | `integration_onedrive.account.connected` | A user connected a OneDrive account with the "Connect to OneDrive" button in the "Data migration" personal settings section. |
 | `integration_onedrive.account.disconnected` | A user disconnected their OneDrive account. |
 | `integration_onedrive.admin_config.updated` | An admin changed a setting in the "Connected accounts" admin section. The value is written for "Use a popup to authenticate". For the client ID and the client secret, only the name of the setting is written. |
+| `integration_onedrive.file_import.started` | A OneDrive file import was started for a user, from the personal settings or with `occ integration_onedrive:start-import`. The user ID and the target folder are written. |
+| `integration_onedrive.calendar.imported` | A user imported a Microsoft calendar. The user ID and the name of the Nextcloud calendar are written. |
+| `integration_onedrive.contacts.imported` | A user imported their Microsoft contacts. The user ID and the names of the Nextcloud address books are written. |
 
 The app never writes tokens or secrets to the audit log. admin_audit itself writes every `occ` command with its arguments, so the `occ` commands of the app read the client secret and the tokens from the environment or ask for them:
 

@@ -18,4 +18,7 @@ enum Operation: string {
 	case AccountConnected = 'integration_onedrive.account.connected';
 	case AccountDisconnected = 'integration_onedrive.account.disconnected';
 	case AdminConfigUpdated = 'integration_onedrive.admin_config.updated';
+	case FileImportStarted = 'integration_onedrive.file_import.started';
+	case CalendarImported = 'integration_onedrive.calendar.imported';
+	case ContactsImported = 'integration_onedrive.contacts.imported';
 }

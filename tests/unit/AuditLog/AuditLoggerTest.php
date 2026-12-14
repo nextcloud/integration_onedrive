@@ -29,6 +29,9 @@ class AuditLoggerTest extends TestCase {
 			'integration_onedrive.account.connected',
 			'integration_onedrive.account.disconnected',
 			'integration_onedrive.admin_config.updated',
+			'integration_onedrive.file_import.started',
+			'integration_onedrive.calendar.imported',
+			'integration_onedrive.contacts.imported',
 		], array_map(static fn (Operation $o) => $o->value, Operation::cases()));
 	}
 
@@ -76,5 +79,12 @@ class AuditLoggerTest extends TestCase {
 		$this->assertSame('OneDrive admin setting (operation)(params) was changed to 100%%s', $event->getLogMessage());
 		$this->assertSame('OneDrive admin setting (operation)(params) was changed to 100%s', vsprintf($event->getLogMessage(), array_values($parameters)));
 		$this->assertSame($parameters, $event->getParameters());
+	}
+
+	public function testNullParametersAreWrittenAsEmptyStrings(): void {
+		$event = $this->log('OneDrive admin setting %s was changed to %s', ['config_key' => 'use_popup', 'config_value' => null]);
+
+		$this->assertSame(['config_key' => 'use_popup', 'config_value' => ''], $event->getParameters());
+		$this->assertSame('OneDrive admin setting use_popup was changed to ', $event->getLogMessage());
 	}
 }

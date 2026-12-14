@@ -10,6 +10,8 @@ namespace OCA\Onedrive\Service;
 use DateTime;
 use Exception;
 use OCA\Onedrive\AppInfo\Application;
+use OCA\Onedrive\AuditLog\AuditLogger;
+use OCA\Onedrive\AuditLog\Operation;
 use OCA\Onedrive\BackgroundJob\ImportOnedriveJob;
 use OCA\Onedrive\Exceptions\MaxDownloadSizeReachedException;
 use OCP\AppFramework\Services\IAppConfig;
@@ -93,14 +95,17 @@ class OnedriveStorageAPIService {
 	/**
 	 * Service to make requests to Onedrive API
 	 */
-	public function __construct(string $appName,
+	public function __construct(
+		string $appName,
 		LoggerInterface $logger,
 		IRootFolder $root,
 		IConfig $config,
 		IAppConfig $appConfig,
 		IJobList $jobList,
 		UserScopeService $userScopeService,
-		OnedriveAPIService $onedriveApiService) {
+		OnedriveAPIService $onedriveApiService,
+		private AuditLogger $auditLogger,
+	) {
 		$this->appName = $appName;
 		$this->logger = $logger;
 		$this->root = $root;
@@ -161,6 +166,10 @@ class OnedriveStorageAPIService {
 		$this->config->deleteUserValue($userId, Application::APP_ID, 'import_tree');
 
 		$this->jobList->add(ImportOnedriveJob::class, ['user_id' => $userId]);
+		$this->auditLogger->log(Operation::FileImportStarted, 'OneDrive file import of user %s into %s was started', [
+			'user_id' => $userId,
+			'target_path' => $targetPath,
+		]);
 		return ['targetPath' => $targetPath];
 	}
 

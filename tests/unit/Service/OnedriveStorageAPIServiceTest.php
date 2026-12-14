@@ -7,6 +7,8 @@
 
 namespace OCA\Onedrive\Tests;
 
+use OCA\Onedrive\AuditLog\AuditLogger;
+use OCA\Onedrive\AuditLog\Operation;
 use OCA\Onedrive\Service\OnedriveAPIService;
 use OCA\Onedrive\Service\OnedriveStorageAPIService;
 use OCA\Onedrive\Service\UserScopeService;
@@ -32,6 +34,7 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 	private IConfig|MockObject $config;
 	private IAppConfig|MockObject $appConfig;
 	private IJobList|MockObject $jobList;
+	private AuditLogger|MockObject $auditLogger;
 	private Folder|MockObject $folder;
 	private File|MockObject $file;
 
@@ -60,6 +63,7 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 		$this->config->method('getAppValue')->willReturnArgument(2);
 		$this->appConfig = $this->createMock(IAppConfig::class);
 		$this->jobList = $this->createMock(IJobList::class);
+		$this->auditLogger = $this->createMock(AuditLogger::class);
 		$this->service = new OnedriveStorageAPIService(
 			'integration_onedrive',
 			$this->logger,
@@ -69,6 +73,7 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 			$this->jobList,
 			$this->createMock(UserScopeService::class),
 			$this->apiService,
+			$this->auditLogger,
 		);
 
 		$this->file = $this->createMock(File::class);
@@ -376,6 +381,35 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 		$this->assertSame('0', $this->configStore['imported_size']);
 		$this->assertArrayNotHasKey('failed_files', $this->configStore);
 		$this->assertArrayNotHasKey('import_tree', $this->configStore);
+	}
+
+	public function testStartingAnImportWritesOneAuditEntry(): void {
+		$this->useStatefulConfig(['onedrive_output_dir' => '/Imports/OneDrive']);
+		$userFolder = $this->createUserFolderMock();
+		$userFolder->method('nodeExists')->willReturn(false);
+		$this->rootFolder->method('getUserFolder')->willReturn($userFolder);
+		$this->auditLogger->expects($this->once())
+			->method('log')
+			->with(Operation::FileImportStarted, $this->anything(), ['user_id' => 'user1', 'target_path' => '/Imports/OneDrive']);
+
+		$this->service->startImportOnedrive('user1');
+	}
+
+	public function testAnImportThatIsAlreadyRunningOrCannotStartWritesNoAuditEntry(): void {
+		$this->useStatefulConfig(['importing_onedrive' => '1']);
+		$this->auditLogger->expects($this->never())->method('log');
+
+		$this->service->startImportOnedrive('user1');
+
+		$file = $this->createMock(File::class);
+		$file->method('getType')->willReturn(FileInfo::TYPE_FILE);
+		$userFolder = $this->createUserFolderMock();
+		$userFolder->method('nodeExists')->willReturn(true);
+		$userFolder->method('get')->willReturn($file);
+		$this->rootFolder->method('getUserFolder')->willReturn($userFolder);
+		$this->configStore = [];
+
+		$this->assertSame(['error' => 'Impossible to create Onedrive folder'], $this->service->startImportOnedrive('user1'));
 	}
 
 	public function testFileThatCannotBeLookedUpIsLoggedAndCountedAsFailed(): void {
