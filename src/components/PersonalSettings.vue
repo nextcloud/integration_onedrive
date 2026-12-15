@@ -219,7 +219,7 @@ export default {
 
 		lastOnedriveImportDate() {
 			return this.lastOnedriveImportTimestamp !== 0
-				? t('integration_onedrive', 'Last Onedrive import job at {date}', { date: moment.unix(this.lastOnedriveImportTimestamp).format('LLL') })
+				? t('integration_onedrive', 'Last OneDrive import job at {date}', { date: moment.unix(this.lastOnedriveImportTimestamp).format('LLL') })
 				: t('integration_onedrive', 'OneDrive import process will begin soon')
 		},
 
