@@ -18,7 +18,6 @@
     "Use a popup to authenticate" : "Käytä ponnahdusikkunaa tunnistautumista varten",
     "Import job is currently running" : "Tuontityö on meneillään",
     "Import job is scheduled" : "Tuontityö on ajastettu",
-    "Last Onedrive import job at {date}" : "Viimeisin Onedrive-tuonti {date}",
     "Connected to OneDrive!" : "Yhdistetty OneDriveen!",
     "OneDrive OAuth error:" : "OneDriven OAuth-virhe:",
     "OneDrive options saved" : "OneDrive-asetukset tallennettu",

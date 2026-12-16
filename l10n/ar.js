@@ -34,7 +34,6 @@ OC.L10N.register(
     "Use a popup to authenticate" : "استخدم النافذة المنبثقة للتعريف عن نفسك ",
     "Import job is currently running" : "مهمة استيراد تجري حاليا",
     "Import job is scheduled" : "تمت جدولة وظيفة الاستيراد",
-    "Last Onedrive import job at {date}" : "آخر مهمة استيراد لتطبيق OneDrive في {date}",
     "Connected to OneDrive!" : "متصل بـ OneDrive!",
     "OneDrive OAuth error:" : "خطأ OneDrive OAuth:",
     "OneDrive options saved" : "تم حفظ خيارات OneDrive",

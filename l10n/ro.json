@@ -36,7 +36,6 @@
     "Use a popup to authenticate" : "Folosește o fereastră pop-up pentru autentificare",
     "Import job is currently running" : "Sarcina de import rulează în acest moment",
     "Import job is scheduled" : "Sarcina de import este programată",
-    "Last Onedrive import job at {date}" : "Ultima sarcină de import din OneDrive la {date}",
     "OneDrive import process will begin soon" : "Importul din OneDrive va începe în curând",
     "Connected to OneDrive!" : "Conectat la OneDrive!",
     "OneDrive OAuth error:" : "Eroare OAuth OneDrive:",

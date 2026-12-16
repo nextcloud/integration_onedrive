@@ -33,7 +33,6 @@ OC.L10N.register(
     "Use a popup to authenticate" : "Χρησιμοποιήστε ένα αναδυόμενο παράθυρο για έλεγχο ταυτότητας",
     "Import job is currently running" : "Η εργασία εισαγωγής εκτελείται αυτήν τη στιγμή",
     "Import job is scheduled" : "Η εργασία εισαγωγής έχει προγραμματιστεί",
-    "Last Onedrive import job at {date}" : "Τελευταία εργασία εισαγωγής Onedrive στις {date}",
     "Connected to OneDrive!" : "Συνδεθήκατε στο OneDrive!",
     "OneDrive OAuth error:" : "Σφάλμα OAuth OneDrive:",
     "OneDrive options saved" : "Οι επιλογές OneDrive αποθηκεύτηκαν",

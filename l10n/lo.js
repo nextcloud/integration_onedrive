@@ -33,7 +33,6 @@ OC.L10N.register(
     "Use a popup to authenticate" : "ໃຊ້ປັອບອັບເພື່ອຢືນຢັນຕົວຕົນ",
     "Import job is currently running" : "ວຽກການນຳເຂົ້າກຳລັງດຳເນີນການຢູ່",
     "Import job is scheduled" : "ວຽກການນຳເຂົ້າຖືກກຳນົດເວລາໄວ້ແລ້ວ",
-    "Last Onedrive import job at {date}" : "ວຽກການນຳເຂົ້າ Onedrive ຄັ້ງຫຼ້າສຸດເມື່ອ {date}",
     "Connected to OneDrive!" : "ເຊື່ອມຕໍ່ກັບ OneDrive ແລ້ວ!",
     "OneDrive OAuth error:" : "ຂໍ້ຜິດພາດ OneDrive OAuth:",
     "OneDrive options saved" : "ບັນທຶກຕົວເລືອກ OneDrive ແລ້ວ",

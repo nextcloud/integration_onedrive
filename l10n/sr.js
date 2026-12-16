@@ -33,7 +33,6 @@ OC.L10N.register(
     "Use a popup to authenticate" : "Користи искачући прозор за аутентификацију",
     "Import job is currently running" : "Тренутно се извршава посао увоза",
     "Import job is scheduled" : "Заказан је посао увоза",
-    "Last Onedrive import job at {date}" : "Последњи посао увоза Onedrive дана {date}",
     "Connected to OneDrive!" : "Повезано са OneDrive!",
     "OneDrive OAuth error:" : "OneDrive OAuth грешка:",
     "OneDrive options saved" : "Сачуване су OneDrive опције",

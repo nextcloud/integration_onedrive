@@ -38,7 +38,6 @@ OC.L10N.register(
     "Use a popup to authenticate" : "Bain úsáid as preabfhuinneog chun fíordheimhniú a dhéanamh",
     "Import job is currently running" : "Tá post iompórtála ar siúl faoi láthair",
     "Import job is scheduled" : "Tá post iompórtála sceidealaithe",
-    "Last Onedrive import job at {date}" : "An post iompórtála deireanach Onedrive ag {date}",
     "OneDrive import process will begin soon" : "Tosóidh an próiseas allmhairithe OneDrive go luath",
     "Connected to OneDrive!" : "Ceangailte le OneDrive!",
     "OneDrive OAuth error:" : "Earráid OneDrive OAuth:",

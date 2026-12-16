@@ -33,7 +33,6 @@ OC.L10N.register(
     "Use a popup to authenticate" : "Use unha xanela emerxente para autenticarse",
     "Import job is currently running" : "O traballo de importación está en execución",
     "Import job is scheduled" : "O traballo de importación está programado",
-    "Last Onedrive import job at {date}" : "Último traballo de importación de OneDrive o {date}",
     "Connected to OneDrive!" : "Conectado con OneDrive",
     "OneDrive OAuth error:" : "Erro do OAuth de OneDrive:",
     "OneDrive options saved" : "Gardáronse as opcións de OneDrive",

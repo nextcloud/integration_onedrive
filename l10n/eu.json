@@ -30,7 +30,6 @@
     "Use a popup to authenticate" : "Erabili laster-menua autentifikatzeko",
     "Import job is currently running" : "Inportazio lana martxan dago",
     "Import job is scheduled" : "Inportazioa programatuta dago",
-    "Last Onedrive import job at {date}" : "Egindako azken OneDrive inportazioa: {date}",
     "Connected to OneDrive!" : "OneDrive-era konekatuta!",
     "OneDrive OAuth error:" : "OneDrive OAuth errorea:",
     "OneDrive options saved" : "OneDrive aukerak gorde dira",

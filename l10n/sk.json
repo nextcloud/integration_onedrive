@@ -36,7 +36,6 @@
     "Use a popup to authenticate" : "Pre overenie použite kontextové okno",
     "Import job is currently running" : "Importovanie práve prebieha",
     "Import job is scheduled" : "Úloha importu je naplánovaná",
-    "Last Onedrive import job at {date}" : "Posledná úloha importu OneDrive: {date}",
     "OneDrive import process will begin soon" : "Proces importu z OneDrive sa čoskoro začne",
     "Connected to OneDrive!" : "Pripojené k OneDrive!",
     "OneDrive OAuth error:" : "Chyba OAuth OneDrive:",

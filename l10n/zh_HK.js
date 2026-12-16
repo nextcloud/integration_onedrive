@@ -38,7 +38,6 @@ OC.L10N.register(
     "Use a popup to authenticate" : "使用彈出窗口進行身份驗證",
     "Import job is currently running" : "導入作業目前正在運行",
     "Import job is scheduled" : "已排程匯入",
-    "Last Onedrive import job at {date}" : "上次 OneDrive 導入作業於 {date} 執行",
     "OneDrive import process will begin soon" : "OneDrive 匯入流程即將開始",
     "Connected to OneDrive!" : "已連線至 OneDrive！",
     "OneDrive OAuth error:" : "OneDrive OAuth 錯誤：",

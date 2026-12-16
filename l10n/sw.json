@@ -31,7 +31,6 @@
     "Use a popup to authenticate" : "Tumia dirisha ibukizi ili kuthibitisha",
     "Import job is currently running" : "Kazi ya uingizaji inafanya kazi sasa",
     "Import job is scheduled" : "Kazi ya uingizaji imepangwa",
-    "Last Onedrive import job at {date}" : "Kazi ya mwisho ya uingizaji wa OneDrive katika {date}",
     "Connected to OneDrive!" : "Imeunganishwa kwenye OneDrive",
     "OneDrive OAuth error:" : "Hitilafu ya OneDrive OAuth",
     "OneDrive options saved" : "Mibadala ya OneDrive imehifadhiwa",

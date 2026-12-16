@@ -38,7 +38,6 @@ OC.L10N.register(
     "Use a popup to authenticate" : "Kasuta autentimiseks hüpikakent",
     "Import job is currently running" : "Importimine on hetkel pooleli",
     "Import job is scheduled" : "Importimine on ajastatud",
-    "Last Onedrive import job at {date}" : "Viimane importimine OneDrive'ist: {date}",
     "OneDrive import process will begin soon" : "OneDrive'i impordiprotsess käivitub õige pea",
     "Connected to OneDrive!" : "Ühendus OneDrive'i teenusega on olemas!",
     "OneDrive OAuth error:" : "OneDrive'i OAuthi viga:",

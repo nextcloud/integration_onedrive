@@ -36,7 +36,6 @@
     "Use a popup to authenticate" : "Kimlik doğrulaması için açılan pencere kullanılsın",
     "Import job is currently running" : "İçe aktarma işlemi şu anda yapılıyor",
     "Import job is scheduled" : "İçe aktarma işlemi zamanlandı",
-    "Last Onedrive import job at {date}" : "Son OneDrive içe aktarımı {date}",
     "OneDrive import process will begin soon" : "Birazdan OneDrive içe aktarmasına başlanacak",
     "Connected to OneDrive!" : "OneDrive bağlantısı kuruldu!",
     "OneDrive OAuth error:" : "OneDrive OAuth sorunu:",

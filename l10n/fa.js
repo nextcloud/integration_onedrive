@@ -33,7 +33,6 @@ OC.L10N.register(
     "Use a popup to authenticate" : "استفاده از پنجره بازشو برای احراز هویت",
     "Import job is currently running" : "کار واردسازی در حال اجراست",
     "Import job is scheduled" : "کار واردسازی زمان‌بندی شده است",
-    "Last Onedrive import job at {date}" : "آخرین کار واردسازی وان‌درایو در {date}",
     "Connected to OneDrive!" : "به وان‌درایو متصل شد!",
     "OneDrive OAuth error:" : "خطای OAuth وان‌درایو:",
     "OneDrive options saved" : "تنظیمات وان‌درایو ذخیره شد",

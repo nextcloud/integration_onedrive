@@ -31,7 +31,6 @@
     "Use a popup to authenticate" : "Felugró ablak használata a hitelesítéshez",
     "Import job is currently running" : "Az importálási feladat jelenleg fut",
     "Import job is scheduled" : "Az importálási feladat be van ütemezve",
-    "Last Onedrive import job at {date}" : "Az utolsó OneDrive importálási feladat ideje: {date}",
     "OneDrive import process will begin soon" : "A OneDrive importálási folyamata hamarosan elindul",
     "Connected to OneDrive!" : "Kapcsolódva a OneDrive-hoz.",
     "OneDrive OAuth error:" : "OneDrive OAuth hiba:",

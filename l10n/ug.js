@@ -33,7 +33,6 @@ OC.L10N.register(
     "Use a popup to authenticate" : "دەلىللەش ئۈچۈن قاڭقىش كۆزنىكى ئىشلىتىڭ",
     "Import job is currently running" : "ھازىر ئىمپورت خىزمىتى ئىجرا بولۇۋاتىدۇ",
     "Import job is scheduled" : "ئىمپورت خىزمىتى ئورۇنلاشتۇرۇلغان",
-    "Last Onedrive import job at {date}" : "ئەڭ ئاخىرقى Onedrive ئىمپورت خىزمىتى {date}",
     "Connected to OneDrive!" : "OneDrive غا ئۇلاندى!",
     "OneDrive OAuth error:" : "OneDrive OAuth خاتالىقى:",
     "OneDrive options saved" : "OneDrive تاللانمىلىرى ساقلاندى",

@@ -33,7 +33,6 @@ OC.L10N.register(
     "Use a popup to authenticate" : "Використовуйте спливаюче вікно для автентифікації",
     "Import job is currently running" : "Наразі виконується завдання імпорту",
     "Import job is scheduled" : "Заплановано завдання імпорту",
-    "Last Onedrive import job at {date}" : "Останнє завдання з імпорту Onedrive на {date}",
     "Connected to OneDrive!" : "Підключено до OneDrive!",
     "OneDrive OAuth error:" : "Помилка OneDrive OAuth:",
     "OneDrive options saved" : "Параметри OneDrive збережено",

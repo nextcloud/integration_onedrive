@@ -33,7 +33,6 @@ OC.L10N.register(
     "Use a popup to authenticate" : "Autentifikavimui naudokite iššokantį langą",
     "Import job is currently running" : "Šiuo metu vykdoma importavimo užduotis",
     "Import job is scheduled" : "Importavimo užduotis yra suplanuota",
-    "Last Onedrive import job at {date}" : "Paskutinė „OneDrive“ importo užduotis atlikta - {date}",
     "OneDrive import process will begin soon" : "„OneDrive“ importavimo procesas netrukus prasidės.",
     "Connected to OneDrive!" : "Prisijungta prie „OneDrive“!",
     "OneDrive OAuth error:" : "„OneDrive OAuth“ klaida:",

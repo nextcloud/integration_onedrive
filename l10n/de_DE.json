@@ -36,7 +36,6 @@
     "Use a popup to authenticate" : "Pop-Up zur Authentifizierung verwenden",
     "Import job is currently running" : "Der Import läuft noch",
     "Import job is scheduled" : "Import ist geplant",
-    "Last Onedrive import job at {date}" : "Letzter Onedrive-Importauftrag am {date}",
     "OneDrive import process will begin soon" : "OneDrive-Import wird in Kürze beginnen",
     "Connected to OneDrive!" : "Mit OneDrive verbunden!",
     "OneDrive OAuth error:" : "OneDrive OAuth-Fehler:",

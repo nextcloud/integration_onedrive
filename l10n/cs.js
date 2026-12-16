@@ -33,7 +33,6 @@ OC.L10N.register(
     "Use a popup to authenticate" : "Ověřte se ve vyskakovacím okně",
     "Import job is currently running" : "Právě probíhá úloha importu",
     "Import job is scheduled" : "Úloha importu naplánována",
-    "Last Onedrive import job at {date}" : "Poslední import OneDrive proběhl {date}",
     "Connected to OneDrive!" : "Připojeno k OneDrive!",
     "OneDrive OAuth error:" : "Chyba OneDrive OAuth:",
     "OneDrive options saved" : "Předvolby pro OneDrive uloženy",

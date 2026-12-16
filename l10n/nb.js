@@ -33,7 +33,6 @@ OC.L10N.register(
     "Use a popup to authenticate" : "Bruk en popup for å autentisere",
     "Import job is currently running" : "Importjobben kjører for øyeblikket",
     "Import job is scheduled" : "Importjobb er planlagt",
-    "Last Onedrive import job at {date}" : "Siste Onedrive-importjobb den {date}",
     "Connected to OneDrive!" : "Koblet til OneDrive!",
     "OneDrive OAuth error:" : "OneDrive OAuth-feil:",
     "OneDrive options saved" : "Alternativer for OneDrive lagret",

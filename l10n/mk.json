@@ -25,7 +25,6 @@
     "Client secret" : "Тајна на клиент",
     "Client secret of your OneDrive application" : "Клиент тајна на вашата OneDrive апликација",
     "Use a popup to authenticate" : "користи скокачки прозор за автентификација",
-    "Last Onedrive import job at {date}" : "Последни увезени Onedrive податоци на {date}",
     "Connected to OneDrive!" : "Поврзано со OneDrive!",
     "OneDrive options saved" : "Зачувани се OneDrive параметри",
     "Failed to save OneDrive options" : "Неуспешно зачувување на OneDrive параметри",
