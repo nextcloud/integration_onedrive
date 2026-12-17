@@ -38,6 +38,7 @@ OC.L10N.register(
     "Use a popup to authenticate" : "Use a popup to authenticate",
     "Import job is currently running" : "Import job is currently running",
     "Import job is scheduled" : "Import job is scheduled",
+    "Last OneDrive import job at {date}" : "Last OneDrive import job at {date}",
     "OneDrive import process will begin soon" : "OneDrive import process will begin soon",
     "Connected to OneDrive!" : "Connected to OneDrive!",
     "OneDrive OAuth error:" : "OneDrive OAuth error:",
