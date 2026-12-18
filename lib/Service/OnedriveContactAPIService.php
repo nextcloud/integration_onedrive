@@ -258,11 +258,11 @@ class OnedriveContactAPIService {
 
 	/**
 	 * @param string $userId
-	 * @param array{ id: string } $contact
+	 * @param string $contactId
 	 * @return array{type: string, content: mixed}|null
 	 */
-	private function getContactPhoto(string $userId, array $contact): ?array {
-		$endPoint = 'me/contacts/' . $contact['id'] . '/photo/$value';
+	private function getContactPhoto(string $userId, string $contactId): ?array {
+		$endPoint = 'me/contacts/' . $contactId . '/photo/$value';
 		$result = $this->onedriveApiService->request($userId, $endPoint, [], 'GET', false);
 
 		if (isset($result['error'])) {
@@ -421,7 +421,7 @@ class OnedriveContactAPIService {
 		}
 
 		// photo
-		$photo = $this->getContactPhoto($userId, $c);
+		$photo = $this->getContactPhoto($userId, $c['id']);
 		if ($photo !== null) {
 			$type = 'JPEG';
 			if ($photo['type'] === 'image/png') {
