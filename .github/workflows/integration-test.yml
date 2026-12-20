@@ -99,6 +99,7 @@ jobs:
           # batches of minutes each. Import until a few files have arrived, then stop: the import
           # stays in progress, which the second run below takes into account.
           max_imported=0
+          # a cron run in the second the job was queued in can end before it reaches the job, so cron runs once a second
           for run in {1..9}; do
             date
             echo "round $run starting"
@@ -112,6 +113,7 @@ jobs:
               echo "Files imported successfully, stopping early"
               break
             fi
+            sleep 1
           done
           date
           echo "MAX_IMPORTED=$max_imported" >> "$GITHUB_ENV"
@@ -261,14 +263,18 @@ jobs:
         run: |
           php occ ${{ env.APP_NAME }}:start-import admin
           importing=1
-          for run in {1..4}; do
+          # a cron run in the second the job was queued in can end before it reaches the job, so cron runs once a second
+          for run in {1..30}; do
             php cron.php
             importing=$(php occ user:setting admin ${{ env.APP_NAME }} importing_onedrive 2>/dev/null | tail -1 || echo "1")
             echo "round $run: importing=$importing"
             if [ "$importing" = "0" ]; then break; fi
+            sleep 1
           done
           if [ "$importing" != "0" ]; then
             echo "The import did not finish"
+            php occ background-job:list -c 'OCA\Onedrive\BackgroundJob\ImportOnedriveJob'
+            for key in importing_onedrive onedrive_import_running nb_imported_files; do echo "$key=$(php occ user:setting admin ${{ env.APP_NAME }} $key 2>/dev/null | tail -1)"; done
             exit 1
           fi
 
@@ -365,15 +371,19 @@ jobs:
           echo "STUB_LOG_LINES=$(wc -l < stub.log)" >> "$GITHUB_ENV"
           php occ ${{ env.APP_NAME }}:start-import admin
           importing=1
-          for run in {1..8}; do
+          # a cron run in the second the job was queued in can end before it reaches the job, so cron runs once a second
+          for run in {1..30}; do
             php cron.php
             importing=$(php occ user:setting admin ${{ env.APP_NAME }} importing_onedrive 2>/dev/null | tail -1 || echo "1")
             imported=$(php occ user:setting admin ${{ env.APP_NAME }} nb_imported_files 2>/dev/null | tail -1 || echo "?")
-            echo "batch $run: importing=$importing imported=$imported"
+            echo "round $run: importing=$importing imported=$imported"
             if [ "$importing" = "0" ]; then break; fi
+            sleep 1
           done
           if [ "$importing" != "0" ]; then
             echo "The import did not finish"
+            php occ background-job:list -c 'OCA\Onedrive\BackgroundJob\ImportOnedriveJob'
+            for key in importing_onedrive onedrive_import_running nb_imported_files; do echo "$key=$(php occ user:setting admin ${{ env.APP_NAME }} $key 2>/dev/null | tail -1)"; done
             exit 1
           fi
 
@@ -442,15 +452,18 @@ jobs:
           php occ ${{ env.APP_NAME }}:start-import admin
           fail=0
           importing=1
-          # a queued job is not always picked by the first cron run
-          for run in {1..4}; do
+          # a cron run in the second the job was queued in can end before it reaches the job, so cron runs once a second
+          for run in {1..30}; do
             php cron.php
             importing=$(php occ user:setting admin ${{ env.APP_NAME }} importing_onedrive 2>/dev/null | tail -1 || echo "1")
             echo "round $run: importing=$importing"
             if [ "$importing" = "0" ]; then break; fi
+            sleep 1
           done
           if [ "$importing" != "0" ]; then
             echo "the import should have given up, importing_onedrive is '$importing'"
+            php occ background-job:list -c 'OCA\Onedrive\BackgroundJob\ImportOnedriveJob'
+            for key in importing_onedrive onedrive_import_running nb_imported_files; do echo "$key=$(php occ user:setting admin ${{ env.APP_NAME }} $key 2>/dev/null | tail -1)"; done
             fail=1
           fi
           notification=$(curl -s -u admin:admin -H 'OCS-APIRequest: true' -H 'Accept: application/json' \
