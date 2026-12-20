@@ -10,6 +10,10 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Count the files of every folder an import batch continues
+
 ## 3.7.0 - 2026-12-09
 
 ### Added

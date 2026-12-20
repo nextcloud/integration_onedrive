@@ -554,6 +554,18 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 		$this->assertSame('1', $this->configStore['nb_skipped_files'] ?? '0');
 	}
 
+	public function testABatchCountsTheFilesOfEveryFolderItContinues(): void {
+		$this->statefulDriveWithTwoRootPages(200);
+		// two unfinished folders, both continued by this batch
+		$importTree = ['' => 'page2', '/sub' => 'todo'];
+
+		$this->service->importFiles('user1', '/Import', null, 0, 1, $importTree);
+
+		$this->assertSame(['second-page-1.jpg', 'second-page-2.jpg', 'nested.jpg'], $this->downloadedFiles);
+		$this->assertSame('4', $this->configStore['nb_imported_files'], 'the one file of the batches before and the three of this one');
+		$this->assertSame('600', $this->configStore['imported_size']);
+	}
+
 	public function testResumingAFolderAsksForThePageItStoppedIn(): void {
 		$this->statefulDriveWithTwoRootPages(200);
 		$importTree = ['' => 'page2'];

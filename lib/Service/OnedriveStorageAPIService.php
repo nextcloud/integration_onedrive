@@ -323,6 +323,8 @@ class OnedriveStorageAPIService {
 					$userId, $topFolder, $maxDownloadSize, 0, 0, 0, '', $alreadyImportedSize, $alreadyImportedNumber, $importTree
 				);
 			} else {
+				// what this batch brought so far, carried from one unfinished directory to the next
+				$downloadResult = ['downloadedSize' => 0, 'totalSeenNumber' => 0, 'nbDownloaded' => 0];
 				foreach ($importTree as $path => $state) {
 					if (!isset($importTree[$path])) {
 						// a directory this batch already finished on its way through a parent
@@ -335,7 +337,9 @@ class OnedriveStorageAPIService {
 						? null
 						: $state;
 					$downloadResult = $this->downloadDir(
-						$userId, $topFolder, $maxDownloadSize, 0, 0, 0, (string)$path, $alreadyImportedSize, $alreadyImportedNumber, $importTree, $resumeToken, $startedBefore
+						$userId, $topFolder, $maxDownloadSize,
+						(int)$downloadResult['downloadedSize'], (int)$downloadResult['totalSeenNumber'], (int)$downloadResult['nbDownloaded'],
+						(string)$path, $alreadyImportedSize, $alreadyImportedNumber, $importTree, $resumeToken, $startedBefore
 					);
 				}
 			}
