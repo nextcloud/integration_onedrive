@@ -45,4 +45,13 @@ class ResumeImportsJobTest extends TestCase {
 		$this->assertSame(['alice', 'bob'], $looked);
 		$this->assertSame(900, $job->getInterval(), 'every 15 minutes with the default timeout');
 	}
+
+	public function testItLooksAsOftenAsABatchCanCountAsDeadWhenThatIsSooner(): void {
+		$service = $this->createMock(OnedriveStorageAPIService::class);
+		$service->method('getJobTimeout')->willReturn(600);
+
+		$job = new ResumeImportsJob($this->createMock(ITimeFactory::class), $service, $this->createMock(IUserConfig::class), $this->createMock(IUserManager::class));
+
+		$this->assertSame(600, $job->getInterval());
+	}
 }

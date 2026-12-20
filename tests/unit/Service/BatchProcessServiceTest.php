@@ -37,6 +37,14 @@ class BatchProcessServiceTest extends TestCase {
 		$this->assertTrue($this->service->isGone((string)json_encode($process)));
 	}
 
+	public function testAnotherProcessThatGotTheSameIdLaterMeansTheBatchIsGone(): void {
+		$process = json_decode($this->service->current(), true);
+		// this process's id, but a process that started at another time
+		$process['start'] = (string)((int)$process['start'] + 1);
+
+		$this->assertTrue($this->service->isGone((string)json_encode($process)));
+	}
+
 	public function testAProcessOfAnotherMachineOrOfAnOlderVersionIsNeverGone(): void {
 		$process = json_decode($this->service->current(), true);
 		$process['machine'] = 'another-host|another-boot|pid:[1]';
