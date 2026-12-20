@@ -25,6 +25,8 @@ require_once __DIR__ . '/../../vendor/autoload.php';
 class Application extends App implements IBootstrap {
 
 	public const APP_ID = 'integration_onedrive';
+
+	/** Seconds a batch of the import job may show no sign of life before it counts as dead, see the import_job_timeout app setting. */
 	public const IMPORT_JOB_TIMEOUT = 3600;
 
 	/**

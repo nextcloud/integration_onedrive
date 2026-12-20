@@ -9,18 +9,26 @@ namespace OCA\Onedrive\Tests;
 
 use OCA\Onedrive\AuditLog\AuditLogger;
 use OCA\Onedrive\AuditLog\Operation;
+use OCA\Onedrive\BackgroundJob\ImportOnedriveJob;
+use OCA\Onedrive\Service\BatchProcessService;
 use OCA\Onedrive\Service\OnedriveAPIService;
 use OCA\Onedrive\Service\OnedriveStorageAPIService;
 use OCA\Onedrive\Service\UserScopeService;
 use OCP\AppFramework\Services\IAppConfig;
 use OCP\BackgroundJob\IJobList;
+use OCP\Config\IUserConfig;
 use OCP\Files\File;
 use OCP\Files\FileInfo;
 use OCP\Files\Folder;
 use OCP\Files\ForbiddenException;
 use OCP\Files\IRootFolder;
+use OCP\Files\InvalidPathException;
 use OCP\Files\IUserFolder;
+use OCP\Files\NotFoundException;
 use OCP\IConfig;
+use OCP\Lock\ILockingProvider;
+use OCP\Lock\LockedException;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\LoggerInterface;
@@ -35,6 +43,7 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 	private IAppConfig|MockObject $appConfig;
 	private IJobList|MockObject $jobList;
 	private AuditLogger|MockObject $auditLogger;
+	private BatchProcessService|MockObject $batchProcess;
 	private Folder|MockObject $folder;
 	private File|MockObject $file;
 
@@ -48,6 +57,60 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 
 	/** @var string[] the downloads the app asked for, in order */
 	private array $downloadedFiles = [];
+
+	/** @var string[] the files the app deleted, by their path in the target folder */
+	private array $deletedFiles = [];
+
+	/** @var string|string[]|null the files whose downloads kill the batch, see killTheBatchWhileDownloading() */
+	private string|array|null $killWhileDownloading = null;
+
+	/** @var string[] the files a killed batch held the lock of, see runTheImportJob() */
+	private array $lockedFiles = [];
+
+	/** Whether the locks a killed batch held outlive it, see runTheImportJob(). */
+	private bool $deadLocksStay = false;
+
+	/** @var array<int, string> the files the import created, by file id */
+	private array $fileIds = [];
+
+	/** @var array<string, string> the etag of each file, by its path in the target folder */
+	private array $etags = [];
+
+	/** The listing that kills the batch, see killTheBatchWhileListing(). */
+	private ?string $killWhileListing = null;
+
+	/** @var string[] the errors the app logged */
+	private array $errors = [];
+
+	/** Called with the key before a user value is deleted. */
+	private ?\Closure $beforeConfigDelete = null;
+
+	/** Called with the key and the value before a user value is set. */
+	private ?\Closure $beforeConfigSet = null;
+
+	/** @var string[] the files on the second page of the root, see statefulDriveWithTwoRootPages() */
+	private array $secondPageFiles = ['second-page-1.jpg', 'second-page-2.jpg'];
+
+	/** @var array<string, int> the size the drive lists for a file, by its name */
+	private array $listedSizes = [];
+
+	/** @var array<string, int> the size of each file, by its path in the target folder, 0 if not given */
+	private array $sizes = [];
+
+	/** @var string[] the batch is killed when it looks up the first of these files, then the next one, ... */
+	private array $killWhenLookingUp = [];
+
+	/** @var string[] the file names the server refuses to create */
+	private array $refusedNames = [];
+
+	/** Whether another process holds the batch claim of the locking provider. */
+	private bool $claimBusy = false;
+
+	/** Whether the batch claim of the locking provider is held right now. */
+	private bool $claimHeld = false;
+
+	/** @var bool[] whether the claim was held at each file deletion */
+	private array $claimHeldAtDelete = [];
 
 	private const STALE_URL = 'https://stale.example.org/download?tempauth=old';
 	private const FRESH_URL = 'https://fresh.example.org/download?tempauth=new';
@@ -64,6 +127,17 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 		$this->appConfig = $this->createMock(IAppConfig::class);
 		$this->jobList = $this->createMock(IJobList::class);
 		$this->auditLogger = $this->createMock(AuditLogger::class);
+		$this->batchProcess = $this->createMock(BatchProcessService::class);
+		$lockingProvider = $this->createMock(ILockingProvider::class);
+		$lockingProvider->method('acquireLock')->willReturnCallback(function (string $path): void {
+			if ($this->claimBusy) {
+				throw new LockedException($path);
+			}
+			$this->claimHeld = true;
+		});
+		$lockingProvider->method('releaseLock')->willReturnCallback(function (): void {
+			$this->claimHeld = false;
+		});
 		$this->service = new OnedriveStorageAPIService(
 			'integration_onedrive',
 			$this->logger,
@@ -74,6 +148,9 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 			$this->createMock(UserScopeService::class),
 			$this->apiService,
 			$this->auditLogger,
+			$this->createMock(IUserConfig::class),
+			$lockingProvider,
+			$this->batchProcess,
 		);
 
 		$this->file = $this->createMock(File::class);
@@ -94,11 +171,17 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 		);
 		$this->config->method('setUserValue')->willReturnCallback(
 			function (string $userId, string $appName, string $key, $value): void {
+				if ($this->beforeConfigSet !== null) {
+					($this->beforeConfigSet)($key, (string)$value);
+				}
 				$this->configStore[$key] = (string)$value;
 			}
 		);
 		$this->config->method('deleteUserValue')->willReturnCallback(
 			function (string $userId, string $appName, string $key): void {
+				if ($this->beforeConfigDelete !== null) {
+					($this->beforeConfigDelete)($key);
+				}
 				unset($this->configStore[$key]);
 			}
 		);
@@ -432,19 +515,22 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 	private function statefulDriveWithTwoRootPages(int $fileSize, array $alreadyThere = []): void {
 		$this->useStatefulConfig([]);
 		$this->apiService->method('request')->willReturnCallback(
-			static function (string $userId, string $endPoint, array $params = []) {
+			function (string $userId, string $endPoint, array $params = []) {
+				if ($endPoint === $this->killWhileListing) {
+					throw new KilledBatch();
+				}
 				if ($endPoint === 'me/drive') {
 					return ['quota' => ['used' => 1000]];
 				}
-				$file = static fn (string $name) => [
+				$file = fn (string $name) => [
 					'name' => $name,
 					'id' => 'id-' . $name,
 					'file' => [],
 					'@microsoft.graph.downloadUrl' => 'https://dl.example.org/' . $name,
-				];
+				] + (isset($this->listedSizes[$name]) ? ['size' => $this->listedSizes[$name]] : []);
 				if ($endPoint === 'me/drive/root/children') {
 					if (($params['$skiptoken'] ?? '') === 'page2') {
-						return ['value' => [$file('second-page-1.jpg'), $file('second-page-2.jpg')]];
+						return ['value' => array_map($file, $this->secondPageFiles)];
 					}
 					return [
 						'value' => [['name' => 'sub', 'id' => 'id-sub', 'folder' => []]],
@@ -461,6 +547,11 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 		$this->apiService->method('fileRequest')->willReturnCallback(
 			function (string $url) {
 				$this->downloadedFiles[] = basename($url);
+				if (in_array(basename($url), (array)$this->killWhileDownloading, true)) {
+					// the cut file stays locked by the dead process
+					$this->lockedFiles[] = '/' . basename($url);
+					throw new KilledBatch();
+				}
 				return ['success' => true];
 			}
 		);
@@ -470,15 +561,31 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 		$folderFor = function (string $path) use (&$folders, $fileSize) {
 			if (!isset($folders[$path])) {
 				$folder = $this->createMock(Folder::class);
-				$folder->method('nodeExists')->willReturnCallback(
-					fn (string $name) => in_array($path . '/' . $name, $this->existingFiles, true)
-				);
+				$folder->method('getPath')->willReturn('/user1/files/OneDrive import' . $path);
+				$folder->method('nodeExists')->willReturnCallback(function (string $name) use ($path) {
+					if (($this->killWhenLookingUp[0] ?? null) === $name) {
+						array_shift($this->killWhenLookingUp);
+						throw new KilledBatch();
+					}
+					return in_array($path . '/' . $name, $this->existingFiles, true);
+				});
 				$folder->method('newFile')->willReturnCallback(function (string $name) use ($path, $fileSize) {
-					$this->existingFiles[] = $path . '/' . $name;
-					$file = $this->createMock(File::class);
+					if (in_array($name, $this->refusedNames, true)) {
+						throw new InvalidPathException('the server refuses ' . $name);
+					}
+					$inTarget = $path . '/' . $name;
+					$this->existingFiles[] = $inTarget;
+					$id = count($this->fileIds) + 100;
+					$this->fileIds[$id] = $inTarget;
+					$this->etags[$inTarget] = 'etag-' . $id;
+					$file = $this->fileNode($inTarget, $id);
 					$file->method('fopen')->willReturnCallback(static fn () => fopen('php://temp', 'w+'));
 					$file->method('stat')->willReturn(['size' => $fileSize]);
-					$file->method('isDeletable')->willReturn(true);
+					// what the server sees once the download is over
+					$file->method('touch')->willReturnCallback(function () use ($inTarget, $id, $fileSize): void {
+						$this->etags[$inTarget] = 'etag-' . $id . '-complete';
+						$this->sizes[$inTarget] = $fileSize;
+					});
 					return $file;
 				});
 				$folders[$path] = $folder;
@@ -486,12 +593,99 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 			return $folders[$path];
 		};
 		$topFolder = $this->createMock(Folder::class);
+		$topFolder->method('getType')->willReturn(FileInfo::TYPE_FOLDER);
 		$topFolder->method('nodeExists')->willReturn(true);
 		$topFolder->method('get')->willReturnCallback(static fn (string $path) => $folderFor($path));
 		$userFolder = $this->createUserFolderMock();
 		$userFolder->method('nodeExists')->willReturn(true);
-		$userFolder->method('get')->willReturn($topFolder);
+		$userFolder->method('getRelativePath')->willReturnCallback(
+			static fn (string $path) => str_starts_with($path, '/user1/files/') ? substr($path, strlen('/user1/files')) : null
+		);
+		$userFolder->method('getPath')->willReturn('/user1/files');
+		// the target folder, or a file in it
+		$userFolder->method('get')->willReturnCallback(function (string $path) use ($topFolder) {
+			$inTarget = preg_replace('#^/(OneDrive import|Import)#', '', $path);
+			if ($inTarget === '') {
+				return $topFolder;
+			}
+			if (!in_array($inTarget, $this->existingFiles, true)) {
+				throw new NotFoundException();
+			}
+			return $this->fileNode($inTarget, (int)array_search($inTarget, $this->fileIds, true));
+		});
+		$userFolder->method('getFirstNodeById')->willReturnCallback(function (int $id) {
+			$inTarget = $this->fileIds[$id] ?? null;
+			return ($inTarget !== null && in_array($inTarget, $this->existingFiles, true)) ? $this->fileNode($inTarget, $id) : null;
+		});
 		$this->rootFolder->method('getUserFolder')->willReturn($userFolder);
+	}
+
+	/**
+	 * A file of the target folder, given by its path in there; its delete() fails while a lock is held on it.
+	 */
+	private function fileNode(string $inTarget, int $id): File|MockObject {
+		$file = $this->createMock(File::class);
+		$file->method('getId')->willReturn($id);
+		$file->method('getPath')->willReturn('/user1/files/OneDrive import' . $inTarget);
+		$file->method('getEtag')->willReturnCallback(fn () => $this->etags[$inTarget] ?? '');
+		$file->method('getSize')->willReturnCallback(fn () => $this->sizes[$inTarget] ?? 0);
+		$file->method('isDeletable')->willReturn(true);
+		$file->expects($this->never())->method('unlock');
+		$file->method('delete')->willReturnCallback(function () use ($inTarget): void {
+			$this->claimHeldAtDelete[] = $this->claimHeld;
+			if (in_array($inTarget, $this->lockedFiles, true)) {
+				throw new LockedException($inTarget);
+			}
+			$this->deletedFiles[] = $inTarget;
+			$this->existingFiles = array_values(array_diff($this->existingFiles, [$inTarget]));
+		});
+		return $file;
+	}
+
+	/**
+	 * The process running a batch is killed whenever it downloads this file: nothing of the batch
+	 * runs after that point. The job catches what an import throws and logs it, so the kill goes
+	 * on from the log call.
+	 */
+	private function killTheBatchWhileDownloading(string|array|null $name): void {
+		$this->killWhileDownloading = $name;
+		$this->logKilledBatches();
+	}
+
+	/** The same as killTheBatchWhileDownloading(), while the batch waits for this listing. */
+	private function killTheBatchWhileListing(?string $endPoint): void {
+		$this->killWhileListing = $endPoint;
+		$this->logKilledBatches();
+	}
+
+	private function logKilledBatches(): void {
+		$this->logger->method('error')->willReturnCallback(function (string $message, array $context = []): void {
+			if (($context['exception'] ?? null) instanceof KilledBatch) {
+				throw $context['exception'];
+			}
+			$this->errors[] = $message;
+		});
+	}
+
+	/**
+	 * Run the import job until the import is over, as cron would, with each killed batch left as a killed process leaves it.
+	 * The next run comes once the killed batch counts as dead, its locks expired unless $deadLocksStay. Returns the kills.
+	 */
+	private function runTheImportJob(int $maxRuns = 8): int {
+		$kills = 0;
+		for ($run = 1; $run <= $maxRuns && ($this->configStore['importing_onedrive'] ?? '0') === '1'; $run++) {
+			try {
+				$this->service->importOnedriveJob('user1');
+			} catch (KilledBatch) {
+				$kills++;
+				$this->configStore['onedrive_import_job_last_start'] = (string)(time() - 7200);
+				$this->configStore['onedrive_import_job_heartbeat'] = (string)(time() - 7200);
+				if (!$this->deadLocksStay) {
+					$this->lockedFiles = [];
+				}
+			}
+		}
+		return $kills;
 	}
 
 	public function testBatchThatRunsOutInAListingComesBackForTheRestOfIt(): void {
@@ -891,4 +1085,507 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 		$this->assertSame('0', $this->configStore['importing_onedrive']);
 		$this->assertArrayNotHasKey('import_tree', $this->configStore);
 	}
+
+
+	public function testABatchQueuesTheNextOneBeforeItImportsAnything(): void {
+		$this->useStatefulConfig(['importing_onedrive' => '1']);
+		$calls = [];
+		$this->apiService->method('request')->willReturnCallback(
+			static function (string $userId, string $endPoint) use (&$calls) {
+				$calls[] = 'request ' . $endPoint;
+				if ($endPoint === 'me/drive') {
+					return ['quota' => ['used' => 1000]];
+				}
+				return $endPoint === 'me/drive/root/children' ? ['value' => []] : [];
+			}
+		);
+		$folder = $this->createUserFolderMock();
+		$folder->method('nodeExists')->willReturn(true);
+		$folder->method('get')->willReturnSelf();
+		$this->rootFolder->method('getUserFolder')->willReturn($folder);
+		$this->jobList->method('scheduleAfter')->willReturnCallback(
+			static function (string $job, int $runAfter, array $argument) use (&$calls): void {
+				$calls[] = 'queue ' . $job . ' ' . json_encode($argument) . ' in ' . ($runAfter - time()) . 's';
+			}
+		);
+		$this->jobList->method('remove')->willReturnCallback(
+			static function (string $job, array $argument) use (&$calls): void {
+				$calls[] = 'unqueue ' . $job . ' ' . json_encode($argument);
+			}
+		);
+
+		$this->service->importOnedriveJob('user1');
+
+		$queued = 'queue ' . ImportOnedriveJob::class . ' {"user_id":"user1"} in ';
+		$this->assertContains($calls[0], [$queued . '300s', $queued . '299s'], 'the next batch is queued first, to look in 5 minutes whether this one is alive');
+		$this->assertSame('request me/drive', $calls[1]);
+		$this->assertSame('unqueue ' . ImportOnedriveJob::class . ' {"user_id":"user1"}', end($calls), 'the finished import has no next batch');
+	}
+
+	public function testABatchThatIsStillAliveIsNotRunTwice(): void {
+		$this->useStatefulConfig([
+			'importing_onedrive' => '1',
+			'onedrive_import_running' => '1',
+			'onedrive_import_job_last_start' => (string)(time() - 5000),
+			'onedrive_import_job_heartbeat' => (string)(time() - 10),
+		]);
+		$this->apiService->expects($this->never())->method('request');
+		$runAfter = null;
+		$this->jobList->expects($this->once())
+			->method('scheduleAfter')
+			->willReturnCallback(static function (string $job, int $at) use (&$runAfter): void {
+				$runAfter = $at - time();
+			});
+
+		$this->service->importOnedriveJob('user1');
+
+		$this->assertContains($runAfter, [299, 300], 'it looks again in 5 minutes');
+		$this->assertSame('1', $this->configStore['onedrive_import_running']);
+	}
+
+	public function testABatchWhoseProcessIsGoneIsTakenOverWithoutWaitingForTheTimeout(): void {
+		// killed 10 seconds ago with the default timeout of an hour, on this machine
+		$this->statefulDriveWithTwoRootPages(200);
+		$this->configStore = [
+			'importing_onedrive' => '1',
+			'onedrive_import_running' => '1',
+			'onedrive_import_job_last_start' => (string)(time() - 10),
+			'onedrive_import_job_heartbeat' => (string)(time() - 10),
+			'onedrive_import_job_process' => '{"pid":4242}',
+		];
+		$this->batchProcess->method('isGone')->with('{"pid":4242}')->willReturn(true);
+
+		$this->runTheImportJob(1);
+
+		$this->assertSame(['second-page-1.jpg', 'second-page-2.jpg', 'nested.jpg'], $this->downloadedFiles);
+		$this->assertSame('0', $this->configStore['importing_onedrive']);
+	}
+
+	public function testAKilledBatchIsContinuedFromTheLastFileItBrought(): void {
+		$this->statefulDriveWithTwoRootPages(200);
+		$this->configStore['importing_onedrive'] = '1';
+		$this->killTheBatchWhileDownloading('second-page-2.jpg');
+
+		$this->assertSame(1, $this->runTheImportJob(1));
+
+		// what the killed batch leaves: its progress up to the file it brought last, and the file it was writing
+		$this->assertSame('1', $this->configStore['onedrive_import_running']);
+		$this->assertSame('1', $this->configStore['nb_imported_files']);
+		$this->assertSame(['' => 'page2', '/sub' => 'todo'], json_decode($this->configStore['import_tree'], true));
+		$unfinished = json_decode($this->configStore['onedrive_import_downloading'], true);
+		$this->assertSame('/user1/files/OneDrive import/second-page-2.jpg', $unfinished['path']);
+		$this->assertSame(1, $unfinished['nb'], 'the file count it does not cover yet');
+
+		$this->killTheBatchWhileDownloading(null);
+		$this->apiService->expects($this->once())
+			->method('sendNCNotification')
+			->with('user1', 'import_onedrive_finished', [
+				'nbImported' => 3,
+				'nbFailed' => 0,
+				'nbSkipped' => 0,
+				'failedFiles' => [],
+				'targetPath' => '/OneDrive import',
+			]);
+
+		$this->assertSame(0, $this->runTheImportJob());
+
+		$this->assertSame(['/second-page-2.jpg'], $this->deletedFiles, 'the cut file was deleted');
+		$this->assertSame(
+			['second-page-1.jpg', 'second-page-2.jpg', 'second-page-2.jpg', 'nested.jpg'],
+			$this->downloadedFiles,
+			'only the file the killed batch was writing was downloaded again'
+		);
+		$this->assertSame('0', $this->configStore['importing_onedrive']);
+		$this->assertArrayNotHasKey('onedrive_import_downloading', $this->configStore);
+		$this->assertArrayNotHasKey('onedrive_import_interruptions', $this->configStore);
+	}
+
+	public function testACutFileLockedBySomeoneElseIsWaitedFor(): void {
+		$this->statefulDriveWithTwoRootPages(200);
+		$this->configStore['importing_onedrive'] = '1';
+		$this->killTheBatchWhileDownloading('second-page-2.jpg');
+		$this->deadLocksStay = true;
+		$this->runTheImportJob(1);
+		$this->killTheBatchWhileDownloading(null);
+		$queued = [];
+		$this->jobList->method('scheduleAfter')->willReturnCallback(static function (string $job, int $at) use (&$queued): void {
+			$queued[] = $at - time();
+		});
+
+		$this->runTheImportJob(1);
+
+		$this->assertSame(['second-page-1.jpg', 'second-page-2.jpg'], $this->downloadedFiles, 'the batch stops at the locked file');
+		$this->assertSame([], $this->deletedFiles);
+		$this->assertContains(end($queued), [299, 300], 'it looks again in 5 minutes');
+		$this->assertArrayHasKey('onedrive_import_cut_file', $this->configStore);
+		$this->assertSame('1', $this->configStore['importing_onedrive']);
+
+		$this->lockedFiles = [];
+		$this->runTheImportJob();
+
+		$this->assertSame(['/second-page-2.jpg'], $this->deletedFiles);
+		$this->assertSame('0', $this->configStore['importing_onedrive']);
+	}
+
+	public function testCancellingAfterAKillDeletesTheCutFileAndClearsTheMarks(): void {
+		$this->statefulDriveWithTwoRootPages(200);
+		$this->configStore['importing_onedrive'] = '1';
+		$this->killTheBatchWhileDownloading('second-page-2.jpg');
+		$this->runTheImportJob(1);
+		// what the settings page sends
+		$this->configStore['importing_onedrive'] = '0';
+		$this->apiService->expects($this->never())->method('sendNCNotification');
+
+		$this->service->importOnedriveJob('user1');
+
+		$this->assertSame(['/second-page-2.jpg'], $this->deletedFiles);
+		$this->assertSame('0', $this->configStore['onedrive_import_running']);
+		$this->assertArrayNotHasKey('onedrive_import_downloading', $this->configStore);
+		$this->assertSame(['second-page-1.jpg', 'second-page-2.jpg'], $this->downloadedFiles, 'nothing else downloaded');
+	}
+
+	public function testCancellingAfterAKillWaitsUntilTheCutFileIsUnlocked(): void {
+		$this->statefulDriveWithTwoRootPages(200);
+		$this->configStore['importing_onedrive'] = '1';
+		$this->killTheBatchWhileDownloading('second-page-2.jpg');
+		$this->deadLocksStay = true;
+		$this->runTheImportJob(1);
+		$this->configStore['importing_onedrive'] = '0';
+		$queued = [];
+		$this->jobList->method('scheduleAfter')->willReturnCallback(static function (string $job, int $at) use (&$queued): void {
+			$queued[] = $at - time();
+		});
+
+		$this->service->importOnedriveJob('user1');
+
+		$this->assertSame([], $this->deletedFiles);
+		$this->assertContains(end($queued), [299, 300], 'it looks again in 5 minutes');
+		$this->assertSame('1', $this->configStore['onedrive_import_running']);
+		$this->assertArrayHasKey('onedrive_import_downloading', $this->configStore);
+
+		$this->lockedFiles = [];
+		$this->service->importOnedriveJob('user1');
+
+		$this->assertSame(['/second-page-2.jpg'], $this->deletedFiles);
+		$this->assertSame('0', $this->configStore['onedrive_import_running']);
+		$this->assertArrayNotHasKey('onedrive_import_downloading', $this->configStore);
+		$this->assertSame([false, false], $this->claimHeldAtDelete, 'the cut file is deleted outside the claim');
+	}
+
+	public function testABatchKilledWhileItCleansUpAfterADeadOneIsTakenOver(): void {
+		$this->statefulDriveWithTwoRootPages(200);
+		$this->configStore['importing_onedrive'] = '1';
+		$this->killTheBatchWhileDownloading('second-page-2.jpg');
+		$this->runTheImportJob(1);
+		$this->killTheBatchWhileDownloading(null);
+		// the next batch dies right after it deleted the cut file
+		$killed = false;
+		$this->beforeConfigDelete = function (string $key) use (&$killed): void {
+			if ($key === 'onedrive_import_downloading' && $this->deletedFiles !== [] && !$killed) {
+				$killed = true;
+				throw new KilledBatch();
+			}
+		};
+		$this->apiService->expects($this->once())
+			->method('sendNCNotification')
+			->with('user1', 'import_onedrive_finished', $this->callback(static fn (array $p) => $p['nbImported'] === 3 && $p['nbSkipped'] === 0 && $p['nbFailed'] === 0));
+
+		$this->assertSame(1, $this->runTheImportJob());
+
+		$this->assertSame([false], $this->claimHeldAtDelete, 'the cut file is deleted outside the claim');
+		$this->assertSame(['second-page-1.jpg', 'second-page-2.jpg', 'second-page-2.jpg', 'nested.jpg'], $this->downloadedFiles);
+		$this->assertSame('0', $this->configStore['importing_onedrive']);
+	}
+
+	public function testACutFileThatStaysLockedIsCountedAsFailed(): void {
+		$this->statefulDriveWithTwoRootPages(200);
+		$this->configStore['importing_onedrive'] = '1';
+		$this->killTheBatchWhileDownloading('second-page-2.jpg');
+		$this->deadLocksStay = true;
+		$this->runTheImportJob(1);
+		$this->killTheBatchWhileDownloading(null);
+		// locked for longer than a dead process's lock can last
+		$unfinished = json_decode($this->configStore['onedrive_import_downloading'], true);
+		$unfinished['since'] = time() - 7200;
+		$this->configStore['onedrive_import_downloading'] = json_encode($unfinished);
+		$this->apiService->expects($this->once())
+			->method('sendNCNotification')
+			->with('user1', 'import_onedrive_finished', [
+				'nbImported' => 2,
+				'nbFailed' => 1,
+				'nbSkipped' => 0,
+				'failedFiles' => ['second-page-2.jpg'],
+				'targetPath' => '/OneDrive import',
+			]);
+
+		$this->runTheImportJob();
+
+		$this->assertSame(['second-page-1.jpg', 'second-page-2.jpg', 'nested.jpg'], $this->downloadedFiles);
+		$this->assertSame([], $this->deletedFiles);
+		$this->assertSame('0', $this->configStore['importing_onedrive']);
+	}
+
+	public function testAFileTheUserReplacedAfterAKillIsLeftAlone(): void {
+		$this->statefulDriveWithTwoRootPages(200);
+		$this->configStore['importing_onedrive'] = '1';
+		$this->killTheBatchWhileDownloading('second-page-2.jpg');
+		$this->runTheImportJob(1);
+		$this->configStore['importing_onedrive'] = '0';
+		// the user writes an own file at that path, then starts the import again
+		$this->etags['/second-page-2.jpg'] = 'etag-of-the-users-file';
+
+		$this->service->startImportOnedrive('user1');
+
+		$this->assertSame([], $this->deletedFiles);
+		$this->assertSame('0', $this->configStore['onedrive_import_running']);
+		$this->assertArrayNotHasKey('onedrive_import_downloading', $this->configStore);
+	}
+
+	public function testAKillAfterTheCountersDoesNotCountTheFileTwice(): void {
+		$this->statefulDriveWithTwoRootPages(200);
+		$this->configStore['importing_onedrive'] = '1';
+		$this->logKilledBatches();
+		// the batch dies between the counters of second-page-1.jpg and clearing its marker
+		$killed = false;
+		$this->beforeConfigDelete = function (string $key) use (&$killed): void {
+			if ($key === 'onedrive_import_downloading' && ($this->configStore['nb_imported_files'] ?? '') === '1' && !$killed) {
+				$killed = true;
+				throw new KilledBatch();
+			}
+		};
+		$this->apiService->expects($this->once())
+			->method('sendNCNotification')
+			->with('user1', 'import_onedrive_finished', $this->callback(static fn (array $p) => $p['nbImported'] === 3 && $p['nbSkipped'] === 0));
+
+		$this->assertSame(1, $this->runTheImportJob());
+
+		$this->assertSame([], $this->deletedFiles, 'the counted file is complete and stays');
+		$this->assertSame(['second-page-1.jpg', 'second-page-2.jpg', 'nested.jpg'], $this->downloadedFiles);
+	}
+
+	public function testAFileWhoseDownloadIsKilledAgainAndAgainIsGivenUp(): void {
+		$this->statefulDriveWithTwoRootPages(200);
+		$this->configStore['importing_onedrive'] = '1';
+		$this->killTheBatchWhileDownloading('second-page-2.jpg');
+		$this->apiService->expects($this->once())
+			->method('sendNCNotification')
+			->with('user1', 'import_onedrive_finished', [
+				'nbImported' => 2,
+				'nbFailed' => 1,
+				'nbSkipped' => 0,
+				'failedFiles' => ['second-page-2.jpg'],
+				'targetPath' => '/OneDrive import',
+			]);
+
+		$this->assertSame(3, $this->runTheImportJob());
+
+		$this->assertSame(
+			['second-page-1.jpg', 'second-page-2.jpg', 'second-page-2.jpg', 'second-page-2.jpg', 'nested.jpg'],
+			$this->downloadedFiles,
+			'the rest of the drive was imported without the file'
+		);
+		$this->assertEqualsCanonicalizing(['/second-page-1.jpg', '/sub/nested.jpg'], $this->existingFiles, 'nothing cut is left behind');
+		$this->assertNotEmpty(
+			array_filter($this->errors, static fn (string $m) => str_contains($m, 'gives up on /user1/files/OneDrive import/second-page-2.jpg')),
+			'the log says which file the import gave up on: ' . implode(' / ', $this->errors)
+		);
+		$this->assertSame('0', $this->configStore['importing_onedrive']);
+		$this->assertArrayNotHasKey('onedrive_import_given_up', $this->configStore);
+	}
+
+	public function testTwoFilesKilledOnOnePageAreEachGivenUpOnce(): void {
+		$this->statefulDriveWithTwoRootPages(200);
+		$this->configStore['importing_onedrive'] = '1';
+		$this->killTheBatchWhileDownloading(['second-page-1.jpg', 'second-page-2.jpg']);
+		$this->apiService->expects($this->once())
+			->method('sendNCNotification')
+			->with('user1', 'import_onedrive_finished', [
+				'nbImported' => 1,
+				'nbFailed' => 2,
+				'nbSkipped' => 0,
+				'failedFiles' => ['second-page-1.jpg', 'second-page-2.jpg'],
+				'targetPath' => '/OneDrive import',
+			]);
+
+		$this->assertSame(6, $this->runTheImportJob(12));
+
+		$this->assertSame(['/sub/nested.jpg'], $this->existingFiles);
+	}
+
+	public function testAnImportKilledAgainAndAgainAtTheSamePointStops(): void {
+		$this->statefulDriveWithTwoRootPages(200);
+		$this->configStore['importing_onedrive'] = '1';
+		$this->killTheBatchWhileListing('me/drive/root:%2Fsub:/children');
+		$this->apiService->expects($this->once())
+			->method('sendNCNotification')
+			->with('user1', 'import_onedrive_stopped', [
+				'nbImported' => 2,
+				'nbFailed' => 0,
+				'nbSkipped' => 0,
+				'targetPath' => '/OneDrive import',
+			]);
+		$this->jobList->expects($this->atLeastOnce())->method('remove')->with(ImportOnedriveJob::class, ['user_id' => 'user1']);
+
+		$this->assertSame(3, $this->runTheImportJob());
+
+		$this->assertSame('0', $this->configStore['importing_onedrive'], 'the import is over instead of in progress forever');
+		$this->assertNotEmpty(
+			array_filter($this->errors, static fn (string $m) => str_contains($m, 'interrupted 3 times in a row')),
+			'the log says why the import stopped: ' . implode(' / ', $this->errors)
+		);
+	}
+
+	public function testABatchEndsAsOverBeforeItQueuesTheNextOne(): void {
+		$this->statefulDriveWithTwoRootPages(200);
+		$this->configStore['importing_onedrive'] = '1';
+		$this->appConfig->method('getAppValueString')->willReturnCallback(
+			static fn (string $key, string $default = '', bool $lazy = false) => $key === 'import_batch_size' ? '100' : $default
+		);
+		$runningWhenQueued = null;
+		$this->jobList->expects($this->once())->method('add')->willReturnCallback(function () use (&$runningWhenQueued): void {
+			$runningWhenQueued = $this->configStore['onedrive_import_running'] ?? null;
+		});
+
+		$this->service->importOnedriveJob('user1');
+
+		$this->assertSame('0', $runningWhenQueued);
+	}
+
+	public function testFilesThatArriveBetweenKillsOnOnePageAreProgress(): void {
+		$this->secondPageFiles = ['a.jpg', 'b.jpg', 'c.jpg', 'd.jpg', 'e.jpg'];
+		$this->statefulDriveWithTwoRootPages(200);
+		$this->configStore['importing_onedrive'] = '1';
+		$this->logKilledBatches();
+		// each batch dies between two files, outside a download, one file further than the batch before
+		$this->killWhenLookingUp = ['b.jpg', 'c.jpg', 'd.jpg'];
+		$this->apiService->expects($this->once())
+			->method('sendNCNotification')
+			->with('user1', 'import_onedrive_finished', $this->callback(static fn (array $p) => $p['nbImported'] === 6 && $p['nbSkipped'] === 0));
+
+		$this->assertSame(3, $this->runTheImportJob());
+
+		$this->assertSame(['a.jpg', 'b.jpg', 'c.jpg', 'd.jpg', 'e.jpg', 'nested.jpg'], $this->downloadedFiles);
+	}
+
+	public function testAnImportThatEndsOnAnErrorLeavesNoMarkOfTheFileItWasAt(): void {
+		$this->statefulDriveWithTwoRootPages(200);
+		$this->configStore['importing_onedrive'] = '1';
+		// a name the server does not allow, the import ends on it
+		$this->refusedNames = ['second-page-2.jpg'];
+
+		$this->service->importOnedriveJob('user1');
+
+		$this->assertSame('0', $this->configStore['importing_onedrive']);
+		$this->assertArrayNotHasKey('onedrive_import_downloading', $this->configStore, 'the next import must not take it for a file a killed batch cut');
+	}
+
+	public function testAKillBetweenADownloadAndItsCountKeepsTheFileAndCountsItOnce(): void {
+		$this->listedSizes = ['second-page-1.jpg' => 200];
+		$this->statefulDriveWithTwoRootPages(200);
+		$this->configStore['importing_onedrive'] = '1';
+		$this->logKilledBatches();
+		$killed = false;
+		$this->beforeConfigSet = function (string $key) use (&$killed): void {
+			if ($key === 'imported_size' && !$killed) {
+				$killed = true;
+				throw new KilledBatch();
+			}
+		};
+		$this->apiService->expects($this->once())
+			->method('sendNCNotification')
+			->with('user1', 'import_onedrive_finished', $this->callback(static fn (array $p) => $p['nbImported'] === 3 && $p['nbSkipped'] === 0));
+
+		$this->assertSame(1, $this->runTheImportJob());
+
+		$this->assertSame([], $this->deletedFiles, 'the complete file stays');
+		$this->assertSame(['second-page-1.jpg', 'second-page-2.jpg', 'nested.jpg'], $this->downloadedFiles);
+	}
+
+	public function testAKillRightAfterTheFileWasCreatedLeavesNoEmptyFile(): void {
+		$this->statefulDriveWithTwoRootPages(200);
+		$this->configStore['importing_onedrive'] = '1';
+		$this->logKilledBatches();
+		$killed = false;
+		// the batch dies after creating second-page-2.jpg, before it noted the id of the file
+		$this->beforeConfigSet = function (string $key, string $value) use (&$killed): void {
+			if ($key === 'onedrive_import_downloading' && str_contains($value, 'second-page-2.jpg') && str_contains($value, '"id"') && !$killed) {
+				$killed = true;
+				throw new KilledBatch();
+			}
+		};
+		$this->apiService->expects($this->once())
+			->method('sendNCNotification')
+			->with('user1', 'import_onedrive_finished', $this->callback(static fn (array $p) => $p['nbImported'] === 3 && $p['nbSkipped'] === 0));
+
+		$this->assertSame(1, $this->runTheImportJob());
+
+		$this->assertSame(['/second-page-2.jpg'], $this->deletedFiles, 'the empty file was deleted');
+		$this->assertSame(['second-page-1.jpg', 'second-page-2.jpg', 'nested.jpg'], $this->downloadedFiles);
+	}
+
+	public static function changedCutFiles(): array {
+		return [
+			'a scan saw it while it was written' => [100, true],
+			'the user wrote a larger file of their own' => [300, false],
+		];
+	}
+
+	#[DataProvider('changedCutFiles')]
+	public function testACutFileWithANewEtagIsDeletedOnlyWhileItIsShorterThanOnTheDrive(int $size, bool $deleted): void {
+		$this->listedSizes = ['second-page-2.jpg' => 200];
+		$this->statefulDriveWithTwoRootPages(200);
+		$this->configStore['importing_onedrive'] = '1';
+		$this->killTheBatchWhileDownloading('second-page-2.jpg');
+		$this->runTheImportJob(1);
+		$this->etags['/second-page-2.jpg'] = 'etag-after-a-scan';
+		$this->sizes['/second-page-2.jpg'] = $size;
+		$this->killTheBatchWhileDownloading(null);
+
+		$this->runTheImportJob();
+
+		$this->assertSame('0', $this->configStore['importing_onedrive']);
+		$this->assertSame($deleted ? ['/second-page-2.jpg'] : [], $this->deletedFiles);
+		$this->assertCount($deleted ? 2 : 1, array_keys($this->downloadedFiles, 'second-page-2.jpg'));
+	}
+
+	public function testStartingWhileAnotherProcessHoldsTheClaimChangesNothing(): void {
+		$this->useStatefulConfig(['nb_imported_files' => '7', 'onedrive_import_running' => '1']);
+		$userFolder = $this->createUserFolderMock();
+		$userFolder->method('nodeExists')->willReturn(true);
+		$userFolder->method('get')->willReturn($this->folder);
+		$this->folder->method('getType')->willReturn(FileInfo::TYPE_FOLDER);
+		$this->rootFolder->method('getUserFolder')->willReturn($userFolder);
+		$this->claimBusy = true;
+		$this->jobList->expects($this->never())->method('add');
+
+		$this->assertArrayHasKey('error', $this->service->startImportOnedrive('user1'));
+
+		$this->assertArrayNotHasKey('importing_onedrive', $this->configStore);
+		$this->assertSame('7', $this->configStore['nb_imported_files'], 'the counters of the dead batch are settled before a new import starts');
+	}
+
+	public function testAnImportWithoutAJobOrALiveBatchIsQueuedAgain(): void {
+		$this->useStatefulConfig(['importing_onedrive' => '1']);
+		$this->jobList->method('has')->willReturn(false);
+		$this->jobList->expects($this->once())->method('add')->with(ImportOnedriveJob::class, ['user_id' => 'user1']);
+
+		$this->assertTrue($this->service->queueIfStuck('user1'));
+	}
+
+	public function testAnImportWithAQueuedJobOrALiveBatchIsLeftAlone(): void {
+		$this->useStatefulConfig([
+			'importing_onedrive' => '1',
+			'onedrive_import_running' => '1',
+			'onedrive_import_job_heartbeat' => (string)(time() - 10),
+		]);
+		$this->jobList->method('has')->willReturnOnConsecutiveCalls(true, false);
+		$this->jobList->expects($this->never())->method('add');
+
+		$this->assertFalse($this->service->queueIfStuck('user1'), 'its job is queued');
+		$this->assertFalse($this->service->queueIfStuck('user1'), 'its batch is alive');
+	}
+}
+
+/** Stands for the process running a batch being killed. */
+class KilledBatch extends \RuntimeException {
 }

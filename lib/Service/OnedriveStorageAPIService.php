@@ -13,9 +13,11 @@ use OCA\Onedrive\AppInfo\Application;
 use OCA\Onedrive\AuditLog\AuditLogger;
 use OCA\Onedrive\AuditLog\Operation;
 use OCA\Onedrive\BackgroundJob\ImportOnedriveJob;
+use OCA\Onedrive\Exceptions\CutFileLockedException;
 use OCA\Onedrive\Exceptions\MaxDownloadSizeReachedException;
 use OCP\AppFramework\Services\IAppConfig;
 use OCP\BackgroundJob\IJobList;
+use OCP\Config\IUserConfig;
 use OCP\Files\File;
 use OCP\Files\FileInfo;
 use OCP\Files\Folder;
@@ -25,6 +27,8 @@ use OCP\Files\IRootFolder;
 use OCP\Files\NotFoundException;
 use OCP\Files\NotPermittedException;
 use OCP\IConfig;
+use OCP\Lock\ILockingProvider;
+use OCP\Lock\LockedException;
 use OCP\PreConditionNotMetException;
 use Psr\Log\LoggerInterface;
 use Throwable;
@@ -52,12 +56,32 @@ class OnedriveStorageAPIService {
 	private const FILE_DOWNLOADED = 'downloaded';
 	private const FILE_ALREADY_THERE = 'already there';
 	private const FILE_FAILED = 'failed';
+	/** A file the import gave up on, counted as failed once already. */
+	private const FILE_GIVEN_UP = 'given up';
+
+	/** What became of the file a dead batch was writing. */
+	private const UNFINISHED_GONE = 'gone';
+	private const UNFINISHED_COMPLETE = 'complete';
+	private const UNFINISHED_FOREIGN = 'foreign';
+	private const UNFINISHED_LOCKED = 'locked';
 
 	/**
 	 * How many failed file names are kept to be shown in the import finished
 	 * notification. The full list is in the server log.
 	 */
 	private const MAX_REPORTED_FAILED_FILES = 10;
+
+	/** How often a running batch says that it is still alive, at most, in seconds. */
+	private const HEARTBEAT_INTERVAL = 60;
+
+	/** How often a queued job looks whether the batch before it is still alive, at most, in seconds. */
+	private const CHECK_INTERVAL = 300;
+
+	/** How long past filelocking.ttl the import waits for the lock of a file a dead batch was writing, in seconds. */
+	private const LOCK_GRACE = 900;
+
+	/** After this many interruptions in a row at the same point the import gives up on the file being downloaded, or stops. */
+	private const MAX_INTERRUPTIONS = 3;
 
 	/**
 	 * @var string
@@ -92,6 +116,19 @@ class OnedriveStorageAPIService {
 	 */
 	private $userScopeService;
 
+	/** When the running batch last said that it is alive, and how often it says so. */
+	private int $lastHeartbeat = 0;
+	private int $heartbeatInterval = self::HEARTBEAT_INTERVAL;
+
+	/** The import tree as the running batch last saved it. */
+	private string $savedImportTree = '';
+
+	/** @var list<string> the files the import gave up on, see MAX_INTERRUPTIONS */
+	private array $givenUpFiles = [];
+
+	/** @var ?array the file a dead batch cut that was locked when the batch started, see cleanUpDeadBatch() */
+	private ?array $cutFile = null;
+
 	/**
 	 * Service to make requests to Onedrive API
 	 */
@@ -105,6 +142,9 @@ class OnedriveStorageAPIService {
 		UserScopeService $userScopeService,
 		OnedriveAPIService $onedriveApiService,
 		private AuditLogger $auditLogger,
+		private IUserConfig $userConfig,
+		private ILockingProvider $lockingProvider,
+		private BatchProcessService $batchProcess,
 	) {
 		$this->appName = $appName;
 		$this->logger = $logger;
@@ -141,6 +181,7 @@ class OnedriveStorageAPIService {
 		$targetPath = $this->config->getUserValue($userId, Application::APP_ID, 'onedrive_output_dir', '/OneDrive import');
 		$targetPath = $targetPath ?: '/OneDrive import';
 
+		$this->userConfig->clearCache($userId);
 		$alreadyImporting = $this->config->getUserValue($userId, Application::APP_ID, 'importing_onedrive', '0') === '1';
 		if ($alreadyImporting) {
 			return ['targetPath' => $targetPath];
@@ -156,6 +197,9 @@ class OnedriveStorageAPIService {
 				return ['error' => 'Impossible to create Onedrive folder'];
 			}
 		}
+		if (!$this->settleDeadBatchBeforeStart($userId)) {
+			return ['error' => 'The previous import is still stopping, try again in a few minutes'];
+		}
 		$this->config->setUserValue($userId, Application::APP_ID, 'importing_onedrive', '1');
 		$this->config->setUserValue($userId, Application::APP_ID, 'imported_size', '0');
 		$this->config->setUserValue($userId, Application::APP_ID, 'nb_imported_files', '0');
@@ -164,6 +208,8 @@ class OnedriveStorageAPIService {
 		$this->config->setUserValue($userId, Application::APP_ID, 'last_onedrive_import_timestamp', '0');
 		$this->config->deleteUserValue($userId, Application::APP_ID, 'failed_files');
 		$this->config->deleteUserValue($userId, Application::APP_ID, 'import_tree');
+		$this->config->deleteUserValue($userId, Application::APP_ID, 'onedrive_import_interruptions');
+		$this->config->deleteUserValue($userId, Application::APP_ID, 'onedrive_import_given_up');
 
 		$this->jobList->add(ImportOnedriveJob::class, ['user_id' => $userId]);
 		$this->auditLogger->log(Operation::FileImportStarted, 'OneDrive file import of user %s into %s was started', [
@@ -171,6 +217,55 @@ class OnedriveStorageAPIService {
 			'target_path' => $targetPath,
 		]);
 		return ['targetPath' => $targetPath];
+	}
+
+	/**
+	 * Clean up after a dead batch of the previous import, leaving a live one alone.
+	 *
+	 * @return bool false when another process holds the claim, see claimBatch()
+	 */
+	private function settleDeadBatchBeforeStart(string $userId): bool {
+		if (!$this->claimBatch($userId)) {
+			return false;
+		}
+		try {
+			$this->userConfig->clearCache($userId);
+			if (!$this->isMarkedRunning($userId) || $this->isBatchAlive($userId)) {
+				return true;
+			}
+			$this->markBatchRunning($userId, time());
+		} finally {
+			$this->releaseBatch($userId);
+		}
+		$unfinished = $this->getUnfinishedDownload($userId);
+		if ($unfinished !== null) {
+			// the counters of the previous import do not apply to the new one
+			unset($unfinished['nb'], $unfinished['size']);
+		}
+		try {
+			$this->cleanUpDeadBatch($userId, $unfinished, false);
+		} finally {
+			$this->config->setUserValue($userId, Application::APP_ID, 'onedrive_import_running', '0');
+		}
+		return true;
+	}
+
+	/**
+	 * Queue the import job again for an import in progress that has no job and no live batch.
+	 *
+	 * @return bool whether the job was queued
+	 */
+	public function queueIfStuck(string $userId): bool {
+		$this->userConfig->clearCache($userId);
+		$argument = ['user_id' => $userId];
+		if ($this->config->getUserValue($userId, Application::APP_ID, 'importing_onedrive', '0') !== '1'
+			|| $this->jobList->has(ImportOnedriveJob::class, $argument)
+			|| $this->isBatchAlive($userId)) {
+			return false;
+		}
+		$this->jobList->add(ImportOnedriveJob::class, $argument);
+		$this->logger->warning('The OneDrive import of ' . $userId . ' had no job, it is queued again', ['app' => Application::APP_ID]);
+		return true;
 	}
 
 	/**
@@ -184,41 +279,71 @@ class OnedriveStorageAPIService {
 		$this->userScopeService->setUserScope($userId);
 		$this->userScopeService->setFilesystemScope($userId);
 
-		$importingOnedrive = $this->config->getUserValue($userId, Application::APP_ID, 'importing_onedrive', '0') === '1';
-		if (!$importingOnedrive) {
+		// another process may have changed the values this one has cached
+		$this->userConfig->clearCache($userId);
+		if ($this->config->getUserValue($userId, Application::APP_ID, 'importing_onedrive', '0') !== '1' && !$this->isMarkedRunning($userId)) {
 			return;
 		}
-		$jobRunning = $this->config->getUserValue($userId, Application::APP_ID, 'onedrive_import_running', '0') === '1';
+		$jobArgument = ['user_id' => $userId];
+		$timeout = $this->getJobTimeout();
 		$nowTs = (new DateTime())->getTimestamp();
-		if ($jobRunning) {
-			$lastJobStart = $this->config->getUserValue($userId, Application::APP_ID, 'onedrive_import_job_last_start');
-			if ($lastJobStart !== '' && ($nowTs - intval($lastJobStart) < Application::IMPORT_JOB_TIMEOUT)) {
-				// last job has started less than an hour ago => we consider it can still be running
+		$nextCheck = $nowTs + min(self::CHECK_INTERVAL, $timeout);
+		if (!$this->claimBatch($userId)) {
+			// another run of this job is deciding right now
+			$this->jobList->scheduleAfter(ImportOnedriveJob::class, $nextCheck, $jobArgument);
+			return;
+		}
+		try {
+			// read again under the claim, the values may have changed until it was taken
+			$this->userConfig->clearCache($userId);
+			$importingOnedrive = $this->config->getUserValue($userId, Application::APP_ID, 'importing_onedrive', '0') === '1';
+			$markedRunning = $this->isMarkedRunning($userId);
+			if ($this->isBatchAlive($userId)) {
+				// another batch is at work, look again later
+				$this->jobList->scheduleAfter(ImportOnedriveJob::class, $nextCheck, $jobArgument);
 				return;
 			}
+			if (!$importingOnedrive && !$markedRunning) {
+				return;
+			}
+			if ($importingOnedrive) {
+				// the job list dropped this job before running it, so the next batch is queued before any work
+				$this->jobList->scheduleAfter(ImportOnedriveJob::class, $nextCheck, $jobArgument);
+			}
+			// what a dead batch left is settled after the claim, by this process as the running batch
+			$this->markBatchRunning($userId, $nowTs);
+		} finally {
+			$this->releaseBatch($userId);
 		}
-		$this->config->setUserValue($userId, Application::APP_ID, 'onedrive_import_running', '1');
-		$this->config->setUserValue($userId, Application::APP_ID, 'onedrive_import_job_last_start', strval($nowTs));
+		$unfinished = $markedRunning ? $this->getUnfinishedDownload($userId) : null;
+		if (!$importingOnedrive) {
+			// cancelled while its batch was dead, so its counters no longer matter
+			if ($unfinished !== null) {
+				unset($unfinished['nb'], $unfinished['size']);
+			}
+			if ($this->cleanUpDeadBatch($userId, $unfinished, true)) {
+				$this->config->setUserValue($userId, Application::APP_ID, 'onedrive_import_running', '0');
+			} else {
+				// the cut file is still locked: left marked as a dead batch for the next run
+				$this->config->setUserValue($userId, Application::APP_ID, 'onedrive_import_downloading', (string)json_encode($unfinished));
+				$this->config->setUserValue($userId, Application::APP_ID, 'onedrive_import_job_last_start', '0');
+				$this->config->deleteUserValue($userId, Application::APP_ID, 'onedrive_import_job_heartbeat');
+				$this->jobList->scheduleAfter(ImportOnedriveJob::class, $nextCheck, $jobArgument);
+			}
+			return;
+		}
+		if ($markedRunning) {
+			$this->cleanUpDeadBatch($userId, $unfinished, false);
+		}
+		$this->lastHeartbeat = $nowTs;
+		$this->heartbeatInterval = max(1, min(self::HEARTBEAT_INTERVAL, intdiv($timeout, 4)));
 
 		// import batch of files
-		$targetPath = $this->config->getUserValue($userId, Application::APP_ID, 'onedrive_output_dir', '/OneDrive import');
-		$targetPath = $targetPath ?: '/OneDrive import';
-
-		try {
-			$targetNode = $this->root->getUserFolder($userId)->get($targetPath);
-			if ($targetNode->isShared()) {
-				$this->logger->error('Target path ' . $targetPath . 'is shared, resorting to user root folder');
-				$targetPath = '/';
-			}
-		} catch (NotFoundException) {
-			// noop, folder doesn't exist
-		} catch (NotPermittedException) {
-			$this->logger->error('Cannot determine if target path ' . $targetPath . 'is shared, resorting to root folder');
-			$targetPath = '/';
-		}
+		$targetPath = $this->getTargetPath($userId);
 
 		// get previous progress
 		$importTreeStr = $this->config->getUserValue($userId, Application::APP_ID, 'import_tree', '[]');
+		$this->savedImportTree = $importTreeStr;
 		/** @var array $importTree */
 		$importTree = ($importTreeStr === '[]' || $importTreeStr === '') ? [] : json_decode($importTreeStr, true);
 		// import by batches, 500 MB each unless the admin asked for another size
@@ -226,25 +351,45 @@ class OnedriveStorageAPIService {
 		if ($batchSize <= 0) {
 			$batchSize = Application::IMPORT_BATCH_SIZE;
 		}
+		$cannotGoOn = $markedRunning ? $this->countInterruption($userId, $importTreeStr, $unfinished['path'] ?? '') : null;
 		$alreadyImportedSize = (float)$this->config->getUserValue($userId, Application::APP_ID, 'imported_size', '0');
 		$alreadyImportedNumber = (int)$this->config->getUserValue($userId, Application::APP_ID, 'nb_imported_files', '0');
-		try {
-			$result = $this->importFiles($userId, $targetPath, $batchSize, $alreadyImportedSize, $alreadyImportedNumber, $importTree);
-		} catch (Exception|Throwable $e) {
-			$this->logger->error('OneDrive import job failed: ' . $e->getMessage(), ['app' => Application::APP_ID, 'exception' => $e]);
-			$result = [
-				'error' => $e->getMessage(),
-			];
+		$givenUp = json_decode($this->config->getUserValue($userId, Application::APP_ID, 'onedrive_import_given_up', '[]'), true);
+		$this->givenUpFiles = is_array($givenUp) ? $givenUp : [];
+		$cutFile = json_decode($this->config->getUserValue($userId, Application::APP_ID, 'onedrive_import_cut_file'), true);
+		$this->cutFile = (is_array($cutFile) && is_string($cutFile['path'] ?? null)) ? $cutFile : null;
+		if ($cannotGoOn !== null) {
+			$result = ['error' => $cannotGoOn];
+		} else {
+			try {
+				$result = $this->importFiles($userId, $targetPath, $batchSize, $alreadyImportedSize, $alreadyImportedNumber, $importTree);
+			} catch (Exception|Throwable $e) {
+				$this->logger->error('OneDrive import job failed: ' . $e->getMessage(), ['app' => Application::APP_ID, 'exception' => $e]);
+				$result = [
+					'error' => $e->getMessage(),
+				];
+			}
+		}
+		if (isset($result['finished']) && $result['finished'] && $this->cutFile !== null) {
+			// a cut file the walk did not reach is no longer on the drive
+			$this->settleUnfinishedFile($userId, $this->cutFile);
 		}
 		if (isset($result['error']) || (isset($result['finished']) && $result['finished'])) {
 			// the settings page cancels an import by clearing this while a batch runs: the
 			// user knows it is over and does not need to hear about it
+			$this->userConfig->clearCache($userId);
 			$cancelled = $this->config->getUserValue($userId, Application::APP_ID, 'importing_onedrive', '0') !== '1';
 			// read the counters accumulated over all batches before resetting them
 			$nbImported = (int)$this->config->getUserValue($userId, Application::APP_ID, 'nb_imported_files', '0');
 			$nbFailed = (int)$this->config->getUserValue($userId, Application::APP_ID, 'nb_failed_files', '0');
 			$nbSkipped = (int)$this->config->getUserValue($userId, Application::APP_ID, 'nb_skipped_files', '0');
 			$failedFiles = json_decode($this->config->getUserValue($userId, Application::APP_ID, 'failed_files', '[]'), true) ?: [];
+			$unfinished = $this->getUnfinishedDownload($userId);
+			if ($unfinished !== null) {
+				// the error came while this file was being written
+				$this->settleUnfinishedFile($userId, $unfinished);
+				$this->config->deleteUserValue($userId, Application::APP_ID, 'onedrive_import_downloading');
+			}
 			$this->config->setUserValue($userId, Application::APP_ID, 'importing_onedrive', '0');
 			$this->config->setUserValue($userId, Application::APP_ID, 'imported_size', '0');
 			$this->config->setUserValue($userId, Application::APP_ID, 'nb_imported_files', '0');
@@ -253,6 +398,12 @@ class OnedriveStorageAPIService {
 			$this->config->deleteUserValue($userId, Application::APP_ID, 'failed_files');
 			$this->config->setUserValue($userId, Application::APP_ID, 'last_onedrive_import_timestamp', '0');
 			$this->config->deleteUserValue($userId, Application::APP_ID, 'import_tree');
+			$this->config->deleteUserValue($userId, Application::APP_ID, 'onedrive_import_interruptions');
+			$this->config->deleteUserValue($userId, Application::APP_ID, 'onedrive_import_given_up');
+			$this->config->deleteUserValue($userId, Application::APP_ID, 'onedrive_import_cut_file');
+			$this->config->setUserValue($userId, Application::APP_ID, 'onedrive_import_running', '0');
+			// no next batch
+			$this->jobList->remove(ImportOnedriveJob::class, $jobArgument);
 			if ($cancelled) {
 				$this->logger->info('The OneDrive import of ' . $userId . ' was cancelled', ['app' => Application::APP_ID]);
 			} elseif (isset($result['finished']) && $result['finished']) {
@@ -279,9 +430,282 @@ class OnedriveStorageAPIService {
 			$this->config->setUserValue($userId, Application::APP_ID, 'import_tree', json_encode($importTree));
 			$ts = (new DateTime())->getTimestamp();
 			$this->config->setUserValue($userId, Application::APP_ID, 'last_onedrive_import_timestamp', (string)$ts);
-			$this->jobList->add(ImportOnedriveJob::class, ['user_id' => $userId]);
+			// marked as over before the next batch is due, so that no cron process takes this one for alive
+			$this->config->setUserValue($userId, Application::APP_ID, 'onedrive_import_running', '0');
+			if (!empty($result['waitForLock'])) {
+				$this->jobList->scheduleAfter(ImportOnedriveJob::class, $nowTs + min(self::CHECK_INTERVAL, $timeout), $jobArgument);
+			} else {
+				$this->jobList->add(ImportOnedriveJob::class, $jobArgument);
+			}
 		}
-		$this->config->setUserValue($userId, Application::APP_ID, 'onedrive_import_running', '0');
+	}
+
+	/**
+	 * How long a batch may show no sign of life before it counts as dead, in seconds.
+	 */
+	public function getJobTimeout(): int {
+		$timeout = (int)$this->appConfig->getAppValueString('import_job_timeout', (string)Application::IMPORT_JOB_TIMEOUT, lazy: true);
+		return $timeout > 0 ? $timeout : Application::IMPORT_JOB_TIMEOUT;
+	}
+
+	/**
+	 * Mark this process as the one running the user's batch, under the claim.
+	 */
+	private function markBatchRunning(string $userId, int $nowTs): void {
+		$this->config->setUserValue($userId, Application::APP_ID, 'onedrive_import_running', '1');
+		$this->config->setUserValue($userId, Application::APP_ID, 'onedrive_import_job_last_start', strval($nowTs));
+		$this->config->setUserValue($userId, Application::APP_ID, 'onedrive_import_job_process', $this->batchProcess->current());
+	}
+
+	private function isMarkedRunning(string $userId): bool {
+		return $this->config->getUserValue($userId, Application::APP_ID, 'onedrive_import_running', '0') === '1';
+	}
+
+	/**
+	 * Whether the batch marked as running is alive: it showed a sign of life within the timeout and its process is not gone.
+	 */
+	private function isBatchAlive(string $userId): bool {
+		if (!$this->isMarkedRunning($userId)) {
+			return false;
+		}
+		$lastSignOfLife = max(
+			(int)$this->config->getUserValue($userId, Application::APP_ID, 'onedrive_import_job_last_start', '0'),
+			(int)$this->config->getUserValue($userId, Application::APP_ID, 'onedrive_import_job_heartbeat', '0'),
+		);
+		if (time() - $lastSignOfLife >= $this->getJobTimeout()) {
+			return false;
+		}
+		return !$this->batchProcess->isGone($this->config->getUserValue($userId, Application::APP_ID, 'onedrive_import_job_process'));
+	}
+
+	/**
+	 * Take the right to decide about the user's batches, false if another process holds it.
+	 */
+	private function claimBatch(string $userId): bool {
+		try {
+			$this->lockingProvider->acquireLock($this->batchLockKey($userId), ILockingProvider::LOCK_EXCLUSIVE, 'OneDrive import of ' . $userId);
+			return true;
+		} catch (LockedException) {
+			return false;
+		}
+	}
+
+	private function releaseBatch(string $userId): void {
+		$this->lockingProvider->releaseLock($this->batchLockKey($userId), ILockingProvider::LOCK_EXCLUSIVE);
+	}
+
+	private function batchLockKey(string $userId): string {
+		return Application::APP_ID . '/import/' . md5($userId);
+	}
+
+	/**
+	 * Say that the running batch is still alive, at most once per heartbeat interval.
+	 */
+	private function heartbeat(string $userId): void {
+		$now = time();
+		if ($now - $this->lastHeartbeat < $this->heartbeatInterval) {
+			return;
+		}
+		$this->lastHeartbeat = $now;
+		$this->config->setUserValue($userId, Application::APP_ID, 'onedrive_import_job_heartbeat', (string)$now);
+	}
+
+	/**
+	 * Save where the import stands, before the counters of what it just did: a batch killed from here on is continued from this point.
+	 */
+	private function saveProgress(string $userId, array $importTree): void {
+		$tree = (string)json_encode($importTree);
+		if ($tree !== $this->savedImportTree) {
+			$this->config->setUserValue($userId, Application::APP_ID, 'import_tree', $tree);
+			$this->savedImportTree = $tree;
+		}
+	}
+
+	/**
+	 * The file a batch was downloading when it died, see getFile(), null if none.
+	 *
+	 * @return ?array{path: string, since?: int, nb?: int, size?: float, expect?: int, id?: int, etag?: string}
+	 */
+	private function getUnfinishedDownload(string $userId): ?array {
+		$unfinished = json_decode($this->config->getUserValue($userId, Application::APP_ID, 'onedrive_import_downloading'), true);
+		return (is_array($unfinished) && is_string($unfinished['path'] ?? null)) ? $unfinished : null;
+	}
+
+	/**
+	 * Delete or count the file a dead batch left and clear its marker; a locked one is settled when the walk reaches it.
+	 *
+	 * @param ?array $unfinished see getUnfinishedDownload()
+	 * @param bool $wait whether a locked file keeps the marker until it can be settled
+	 * @return bool false while $wait and that file is locked by someone else
+	 */
+	private function cleanUpDeadBatch(string $userId, ?array $unfinished, bool $wait): bool {
+		if ($unfinished !== null) {
+			$nbImported = (int)$this->config->getUserValue($userId, Application::APP_ID, 'nb_imported_files', '0');
+			// the counters are written after a download is complete: a file counted already is complete
+			if (!isset($unfinished['nb']) || $nbImported <= (int)$unfinished['nb']) {
+				$outcome = $this->settleUnfinishedFile($userId, $unfinished);
+				$locked = $outcome === self::UNFINISHED_LOCKED;
+				if ($locked && $wait && !$this->lockWaitIsOver($unfinished)) {
+					return false;
+				}
+				if (isset($unfinished['nb'], $unfinished['size'])) {
+					$complete = $outcome === self::UNFINISHED_COMPLETE;
+					$this->config->setUserValue($userId, Application::APP_ID, 'imported_size', (string)((float)$unfinished['size'] + ($complete ? (float)($unfinished['expect'] ?? 0) : 0.0)));
+					$this->config->setUserValue($userId, Application::APP_ID, 'nb_imported_files', (string)((int)$unfinished['nb'] + ($complete ? 1 : 0)));
+				}
+				if ($locked) {
+					unset($unfinished['nb'], $unfinished['size'], $unfinished['expect']);
+					$this->config->setUserValue($userId, Application::APP_ID, 'onedrive_import_cut_file', (string)json_encode($unfinished));
+				}
+			}
+			$this->config->deleteUserValue($userId, Application::APP_ID, 'onedrive_import_downloading');
+		}
+		return true;
+	}
+
+	/**
+	 * Whether a locked cut file has been locked for longer than a dead process's lock can last.
+	 */
+	private function lockWaitIsOver(array $unfinished): bool {
+		// the server's default
+		$lockTtl = $this->config->getSystemValueInt('filelocking.ttl', max(3600, (int)ini_get('max_execution_time')));
+		return time() >= (int)($unfinished['since'] ?? 0) + $lockTtl + self::LOCK_GRACE;
+	}
+
+	/**
+	 * Settle the file a dead batch cut once the walk has reached it, see cleanUpDeadBatch().
+	 *
+	 * @return string one of the UNFINISHED_* constants, UNFINISHED_LOCKED once the lock outlasted the wait
+	 * @throws CutFileLockedException while the file is locked and the wait is not over
+	 */
+	private function settleCutFile(string $userId): string {
+		$outcome = $this->settleUnfinishedFile($userId, (array)$this->cutFile);
+		if ($outcome === self::UNFINISHED_LOCKED && !$this->lockWaitIsOver((array)$this->cutFile)) {
+			throw new CutFileLockedException((string)$this->cutFile['path']);
+		}
+		$this->cutFile = null;
+		$this->config->deleteUserValue($userId, Application::APP_ID, 'onedrive_import_cut_file');
+		return $outcome;
+	}
+
+	/**
+	 * Delete the file a dead batch was writing if it is still the import's own and cut off.
+	 *
+	 * @param array $unfinished see getUnfinishedDownload()
+	 * @return string one of the UNFINISHED_* constants
+	 */
+	private function settleUnfinishedFile(string $userId, array $unfinished): string {
+		$path = (string)$unfinished['path'];
+		try {
+			$userFolder = $this->root->getUserFolder($userId);
+			$inTarget = str_starts_with($path, rtrim($userFolder->getPath() . $this->getTargetPath($userId), '/') . '/');
+			if (isset($unfinished['id'])) {
+				$node = $userFolder->getFirstNodeById((int)$unfinished['id']);
+				if ($node === null) {
+					return self::UNFINISHED_GONE;
+				}
+				$own = $inTarget && $node instanceof File && $node->getPath() === $path;
+				if ($own && $node->getEtag() !== ($unfinished['etag'] ?? null)) {
+					// written to the end before the batch died, or seen by a scan while it was written,
+					// unless it is someone else's now
+					$expect = $unfinished['expect'] ?? null;
+					if ($expect === null || $node->getSize() > $expect) {
+						$this->logger->info('OneDrive import of ' . $userId . ' finds ' . $path . ' changed, it is left as it is', ['app' => Application::APP_ID]);
+						return self::UNFINISHED_FOREIGN;
+					}
+					if ($node->getSize() === $expect) {
+						$this->logger->info('OneDrive import of ' . $userId . ' finds ' . $path . ' complete', ['app' => Application::APP_ID]);
+						return self::UNFINISHED_COMPLETE;
+					}
+				}
+			} else {
+				// killed between the marker and the file: only an empty file at that path can be the import's own
+				$relativePath = $userFolder->getRelativePath($path);
+				$node = $relativePath === null ? null : $userFolder->get($relativePath);
+				$own = $inTarget && $node instanceof File && (int)$node->getSize() === 0;
+			}
+			if (!$own || $node === null) {
+				return self::UNFINISHED_FOREIGN;
+			}
+			$node->delete();
+			return self::UNFINISHED_GONE;
+		} catch (NotFoundException) {
+			return self::UNFINISHED_GONE;
+		} catch (LockedException) {
+			return self::UNFINISHED_LOCKED;
+		} catch (Exception $e) {
+			$this->logger->warning('OneDrive could not delete ' . $path . ': ' . $e->getMessage(), ['app' => Application::APP_ID]);
+			return self::UNFINISHED_FOREIGN;
+		}
+	}
+
+	/**
+	 * Count the interruption of the batch before, and give up on what such batches cannot get past.
+	 *
+	 * @param string $downloading the file it was downloading, if any
+	 * @return ?string why the import cannot go on, null if it can
+	 */
+	private function countInterruption(string $userId, string $importTree, string $downloading): ?string {
+		$this->logger->warning(
+			'The last OneDrive import batch of ' . $userId . ' was interrupted' . ($downloading === '' ? '' : ' while downloading ' . $downloading) . ', continuing the import',
+			['app' => Application::APP_ID]
+		);
+		// the point a batch died at: where the import stood, how many files it had brought and the file it was downloading
+		$nbImported = $this->config->getUserValue($userId, Application::APP_ID, 'nb_imported_files', '0');
+		$position = md5($importTree . '|' . $nbImported . '|' . $downloading);
+		$last = json_decode($this->config->getUserValue($userId, Application::APP_ID, 'onedrive_import_interruptions', '{}'), true);
+		$count = (is_array($last) && ($last['position'] ?? null) === $position) ? (int)($last['count'] ?? 0) + 1 : 1;
+		if ($count >= self::MAX_INTERRUPTIONS) {
+			if ($downloading === '') {
+				return 'its batches were interrupted ' . $count . ' times in a row without getting any further';
+			}
+			$this->logger->error(
+				'OneDrive import of ' . $userId . ' gives up on ' . $downloading . ', its download was interrupted ' . $count . ' times in a row',
+				['app' => Application::APP_ID]
+			);
+			$givenUp = json_decode($this->config->getUserValue($userId, Application::APP_ID, 'onedrive_import_given_up', '[]'), true);
+			$givenUp = is_array($givenUp) ? $givenUp : [];
+			$givenUp[] = $downloading;
+			$this->config->setUserValue($userId, Application::APP_ID, 'onedrive_import_given_up', (string)json_encode($givenUp));
+			$this->countFailedFile($userId, basename($downloading));
+			$count = 0;
+		}
+		$this->config->setUserValue($userId, Application::APP_ID, 'onedrive_import_interruptions', (string)json_encode(['position' => $position, 'count' => $count]));
+		return null;
+	}
+
+	/**
+	 * Count a file that could not be downloaded, keeping the first few names for the notification.
+	 */
+	private function countFailedFile(string $userId, string $name): void {
+		$nbFailed = (int)$this->config->getUserValue($userId, Application::APP_ID, 'nb_failed_files', '0');
+		$this->config->setUserValue($userId, Application::APP_ID, 'nb_failed_files', (string)($nbFailed + 1));
+		if ($nbFailed < self::MAX_REPORTED_FAILED_FILES) {
+			$failedFiles = json_decode($this->config->getUserValue($userId, Application::APP_ID, 'failed_files', '[]'), true) ?: [];
+			$failedFiles[] = $name;
+			$this->config->setUserValue($userId, Application::APP_ID, 'failed_files', (string)json_encode($failedFiles));
+		}
+	}
+
+	/**
+	 * The folder of the user the import writes into, relative to the user folder.
+	 */
+	private function getTargetPath(string $userId): string {
+		$targetPath = $this->config->getUserValue($userId, Application::APP_ID, 'onedrive_output_dir', '/OneDrive import');
+		$targetPath = $targetPath ?: '/OneDrive import';
+		try {
+			$targetNode = $this->root->getUserFolder($userId)->get($targetPath);
+			if ($targetNode->isShared()) {
+				$this->logger->error('Target path ' . $targetPath . 'is shared, resorting to user root folder');
+				return '/';
+			}
+		} catch (NotFoundException) {
+			// noop, folder doesn't exist
+		} catch (NotPermittedException) {
+			$this->logger->error('Cannot determine if target path ' . $targetPath . 'is shared, resorting to root folder');
+			return '/';
+		}
+		return $targetPath;
 	}
 
 	/**
@@ -348,6 +772,13 @@ class OnedriveStorageAPIService {
 				'targetPath' => $targetPath,
 				'finished' => false,
 			];
+		} catch (CutFileLockedException $e) {
+			$this->logger->info('OneDrive import of ' . $userId . ' waits for ' . $e->getMessage() . ' to be unlocked', ['app' => Application::APP_ID]);
+			return [
+				'targetPath' => $targetPath,
+				'finished' => false,
+				'waitForLock' => true,
+			];
 		}
 
 		return [
@@ -403,6 +834,7 @@ class OnedriveStorageAPIService {
 		// were "already there": this import downloaded them itself
 		$walkingThePageAgain = $resuming;
 		do {
+			$this->heartbeat($userId);
 			$result = $this->onedriveApiService->request($userId, $endPoint, $params);
 			if (isset($result['error']) || !isset($result['value']) || !is_array($result['value'])) {
 				if (isset($params['$skiptoken']) && !$listingStartedOver) {
@@ -440,31 +872,28 @@ class OnedriveStorageAPIService {
 			}
 			/** @var OneDriveItem $item */
 			foreach ($result['value'] as $item) {
+				$this->heartbeat($userId);
 				if (isset($item['file'])) {
 					$newTotalSeenNumber++;
-					$fileResult = $this->getFile($userId, $folder, $item);
+					$fileResult = $this->getFile($userId, $folder, $item, $alreadyImportedSize + $newDownloadedSize, $alreadyImportedNumber + $newNbDownloaded);
 					if ($fileResult['status'] === self::FILE_DOWNLOADED) {
 						$newDownloadedSize += $fileResult['size'];
 						$newNbDownloaded++;
+						// the position first and the file count last: a batch killed in between is settled by cleanUpDeadBatch()
+						$this->saveProgress($userId, $importTree);
 						$this->config->setUserValue($userId, Application::APP_ID, 'imported_size', (string)($alreadyImportedSize + $newDownloadedSize));
 						$this->config->setUserValue($userId, Application::APP_ID, 'nb_imported_files', (string)($alreadyImportedNumber + $newNbDownloaded));
 						$this->config->setUserValue($userId, Application::APP_ID, 'last_onedrive_import_timestamp', (string)(new \DateTime())->getTimestamp());
+						$this->config->deleteUserValue($userId, Application::APP_ID, 'onedrive_import_downloading');
 						if ($maxDownloadSize !== null && $newDownloadedSize >= $maxDownloadSize) {
 							throw new MaxDownloadSizeReachedException('Download size limit reached');
 						}
 					} elseif ($fileResult['status'] === self::FILE_ALREADY_THERE) {
 						$pageSkipped++;
-					} else {
-						// count files that could not be downloaded and remember the first
-						// few names, to report them in the notification sent when the
-						// import finishes
-						$nbFailed = (int)$this->config->getUserValue($userId, Application::APP_ID, 'nb_failed_files', '0');
-						$this->config->setUserValue($userId, Application::APP_ID, 'nb_failed_files', (string)($nbFailed + 1));
-						if ($nbFailed < self::MAX_REPORTED_FAILED_FILES) {
-							$failedFiles = json_decode($this->config->getUserValue($userId, Application::APP_ID, 'failed_files', '[]'), true) ?: [];
-							$failedFiles[] = $item['name'];
-							$this->config->setUserValue($userId, Application::APP_ID, 'failed_files', json_encode($failedFiles));
-						}
+					} elseif ($fileResult['status'] === self::FILE_FAILED) {
+						$this->saveProgress($userId, $importTree);
+						$this->countFailedFile($userId, $item['name']);
+						$this->config->deleteUserValue($userId, Application::APP_ID, 'onedrive_import_downloading');
 					}
 				}
 				// folders: remember for recursion
@@ -477,6 +906,7 @@ class OnedriveStorageAPIService {
 			}
 			if ($pageSkipped > 0 && !$walkingThePageAgain) {
 				// one write per listing page, skipped files are frequent on re-imports
+				$this->saveProgress($userId, $importTree);
 				$nbSkipped = (int)$this->config->getUserValue($userId, Application::APP_ID, 'nb_skipped_files', '0');
 				$this->config->setUserValue($userId, Application::APP_ID, 'nb_skipped_files', (string)($nbSkipped + $pageSkipped));
 			}
@@ -556,10 +986,12 @@ class OnedriveStorageAPIService {
 	 * @param string $userId
 	 * @param Folder $folder
 	 * @param array $fileItem
+	 * @param float $importedSize imported_size before this file
+	 * @param int $nbImported nb_imported_files before this file
 	 * @return array{status: string, size: float} status is one of the FILE_* constants,
 	 *                                            size is only meaningful for FILE_DOWNLOADED
 	 */
-	private function getFile(string $userId, Folder $folder, array $fileItem): array {
+	private function getFile(string $userId, Folder $folder, array $fileItem, float $importedSize = 0, int $nbImported = 0): array {
 		$fileName = $fileItem['name'];
 		try {
 			$fileExists = $folder->nodeExists($fileName);
@@ -569,12 +1001,32 @@ class OnedriveStorageAPIService {
 			$this->logger->warning('OneDrive cannot check whether file ' . $fileName . ' is already there: ' . $e->getMessage(), ['app' => Application::APP_ID]);
 			return ['status' => self::FILE_FAILED, 'size' => 0.0];
 		}
+		$path = $folder->getPath() . '/' . $fileName;
+		if ($fileExists && $this->cutFile !== null && $this->cutFile['path'] === $path) {
+			if ($this->settleCutFile($userId) === self::UNFINISHED_LOCKED) {
+				$this->logger->warning('OneDrive import of ' . $userId . ' leaves ' . $path . ' cut, it stays locked', ['app' => Application::APP_ID]);
+				return ['status' => self::FILE_FAILED, 'size' => 0.0];
+			}
+			$fileExists = $folder->nodeExists($fileName);
+		}
 		if ($fileExists) {
 			return ['status' => self::FILE_ALREADY_THERE, 'size' => 0.0];
 		}
+		if (in_array($path, $this->givenUpFiles, true)) {
+			return ['status' => self::FILE_GIVEN_UP, 'size' => 0.0];
+		}
 
+		// which file a batch killed from here on leaves cut, with the counters it does not cover yet
+		$unfinished = ['path' => $path, 'since' => time(), 'nb' => $nbImported, 'size' => $importedSize];
+		if (isset($fileItem['size']) && is_int($fileItem['size'])) {
+			$unfinished['expect'] = $fileItem['size'];
+		}
+		$this->config->setUserValue($userId, Application::APP_ID, 'onedrive_import_downloading', (string)json_encode($unfinished));
 		$savedFile = $folder->newFile($fileName);
-		$res = $this->downloadFile($savedFile, $fileItem['@microsoft.graph.downloadUrl'] ?? null);
+		$unfinished['id'] = $savedFile->getId();
+		$unfinished['etag'] = $savedFile->getEtag();
+		$this->config->setUserValue($userId, Application::APP_ID, 'onedrive_import_downloading', (string)json_encode($unfinished));
+		$res = $this->downloadFile($userId, $savedFile, $fileItem['@microsoft.graph.downloadUrl'] ?? null);
 		if (isset($res['error'])) {
 			// The URL from the folder listing is only valid for about an hour, so on a long
 			// import it may have expired by the time this file is reached. Fetch a fresh URL
@@ -583,7 +1035,7 @@ class OnedriveStorageAPIService {
 				? $this->onedriveApiService->getDownloadUrl($userId, $fileItem['id'])
 				: null;
 			if ($freshUrl !== null) {
-				$res = $this->downloadFile($savedFile, $freshUrl);
+				$res = $this->downloadFile($userId, $savedFile, $freshUrl);
 			}
 		}
 		if (isset($res['error'])) {
@@ -608,11 +1060,12 @@ class OnedriveStorageAPIService {
 	/**
 	 * Download $url into $file, truncating whatever an earlier attempt may have written.
 	 *
+	 * @param string $userId
 	 * @param File $file
 	 * @param ?string $url
 	 * @return array request result, error under 'error' on failure
 	 */
-	private function downloadFile(File $file, ?string $url): array {
+	private function downloadFile(string $userId, File $file, ?string $url): array {
 		if ($url === null) {
 			return ['error' => 'no download URL'];
 		}
@@ -620,7 +1073,8 @@ class OnedriveStorageAPIService {
 		if ($resource === false) {
 			return ['error' => 'could not open local file for writing'];
 		}
-		$res = $this->onedriveApiService->fileRequest($url, $resource);
+		// a big file takes a while, the batch is alive as long as it arrives
+		$res = $this->onedriveApiService->fileRequest($url, $resource, fn () => $this->heartbeat($userId));
 		if (is_resource($resource)) {
 			fclose($resource);
 		}

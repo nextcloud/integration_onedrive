@@ -10,9 +10,14 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Added the import_job_timeout app setting, how long an import batch may show no sign of life before it counts as dead
+
 ### Fixed
 
 - Count the files of every folder an import batch continues
+- Continue a files import on its own after a batch was killed, and download the file it was cutting again
 
 ## 3.7.0 - 2026-12-09
 

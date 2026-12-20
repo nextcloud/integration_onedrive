@@ -24,6 +24,9 @@
 		<php min-version="8.2"/>
         <nextcloud min-version="34" max-version="36"/>
     </dependencies>
+    <background-jobs>
+        <job>OCA\Onedrive\BackgroundJob\ResumeImportsJob</job>
+    </background-jobs>
     <commands>
         <command>OCA\Onedrive\Command\Setup</command>
         <command>OCA\Onedrive\Command\SetupUser</command>

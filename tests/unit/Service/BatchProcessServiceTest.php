@@ -1,0 +1,48 @@
+<?php
+
+/**
+ * SPDX-FileCopyrightText: 2026 Nextcloud GmbH and Nextcloud contributors
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+
+namespace OCA\Onedrive\Tests;
+
+use OCA\Onedrive\Service\BatchProcessService;
+use PHPUnit\Framework\TestCase;
+
+class BatchProcessServiceTest extends TestCase {
+
+	private BatchProcessService $service;
+
+	public function setUp(): void {
+		parent::setUp();
+		$this->service = new BatchProcessService();
+		if ($this->service->current() === '') {
+			$this->markTestSkipped('this system does not show its processes under /proc');
+		}
+	}
+
+	public function testALiveProcessIsNotGone(): void {
+		$this->assertFalse($this->service->isGone($this->service->current()));
+	}
+
+	public function testAProcessThatExitedIsGone(): void {
+		$child = proc_open([PHP_BINARY, '-r', ''], [], $pipes);
+		$this->assertIsResource($child);
+		$pid = proc_get_status($child)['pid'];
+		proc_close($child);
+		$process = json_decode($this->service->current(), true);
+		$process['pid'] = $pid;
+
+		$this->assertTrue($this->service->isGone((string)json_encode($process)));
+	}
+
+	public function testAProcessOfAnotherMachineOrOfAnOlderVersionIsNeverGone(): void {
+		$process = json_decode($this->service->current(), true);
+		$process['machine'] = 'another-host|another-boot|pid:[1]';
+		$process['pid'] = 999999999;
+
+		$this->assertFalse($this->service->isGone((string)json_encode($process)), 'only the timeout can tell for another machine');
+		$this->assertFalse($this->service->isGone(''), 'an older version did not note its process');
+	}
+}

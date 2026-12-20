@@ -87,9 +87,10 @@ class OnedriveAPIService {
 	/**
 	 * @param string $url
 	 * @param resource $resource
+	 * @param ?callable $onProgress called again and again while the download is going on
 	 * @return array
 	 */
-	public function fileRequest(string $url, $resource): array {
+	public function fileRequest(string $url, $resource, ?callable $onProgress = null): array {
 		try {
 			$options = [
 				'sink' => $resource,
@@ -107,6 +108,9 @@ class OnedriveAPIService {
 				],
 				'handler' => $this->getKiotaHandlerStack(),
 			];
+			if ($onProgress !== null) {
+				$options['progress'] = $onProgress;
+			}
 
 			$response = $this->client->get($url, $options);
 			$respCode = $response->getStatusCode();

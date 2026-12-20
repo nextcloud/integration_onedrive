@@ -24,6 +24,14 @@ A single run of the file import job downloads 500 MB before it lets the next run
 occ config:app:set integration_onedrive import_batch_size --value 100000000 --lazy
 ```
 
+A killed import batch is taken over where it stopped. The queued next run checks every five minutes and takes over once the batch's process is gone, or once the batch showed no sign of life for an hour (cron on another machine). To change the hour, in seconds:
+
+```
+occ config:app:set integration_onedrive import_job_timeout --value 1800 --lazy
+```
+
+Keep it well above the 30 second HTTP timeout, or a batch that is still working counts as dead and a second one starts next to it.
+
 ### Audit log
 
 When the **admin_audit** app is enabled, the app writes these actions to the audit log. On Nextcloud 36 and later, the operation is in the `data.operation` field of the entry.
