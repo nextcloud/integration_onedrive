@@ -35,6 +35,8 @@ CRON_PID=
 USER_ID=
 LOG_START=0
 FAILURES=()
+# files of the folder that check_folder leaves out of the comparison
+KEPT_FILES=()
 
 log() {
 	echo "[$(date -u +%H:%M:%S)] $*"
@@ -94,6 +96,14 @@ jobs_due_now() {
 		$qb = \OCP\Server::get(\OCP\IDBConnection::class)->getQueryBuilder();
 		$qb->update("jobs")->set("last_checked", $qb->createNamedParameter(0))
 			->where($qb->expr()->eq("class", $qb->createNamedParameter("OCA\\Onedrive\\BackgroundJob\\ImportOnedriveJob")))->executeStatement();'
+}
+
+# the watchdog stays off, so that a case shows what the queued job does on its own
+watchdog_off() {
+	php -r 'require "lib/base.php";
+		$qb = \OCP\Server::get(\OCP\IDBConnection::class)->getQueryBuilder();
+		$qb->update("jobs")->set("last_run", $qb->createNamedParameter(time() + 86400))
+			->where($qb->expr()->eq("class", $qb->createNamedParameter("OCA\\Onedrive\\BackgroundJob\\ResumeImportsJob")))->executeStatement();'
 }
 
 # the watchdog is due now, whatever interval an earlier case left it with
@@ -217,6 +227,7 @@ check_folder() { # paths of the drive that must not be in the folder
 		echo "$sha $size $path"
 	done)
 	actual=$(cd "$(target)" && find . -type f -printf '%P\n' | LC_ALL=C sort | while IFS= read -r f; do
+		for keep in "${KEPT_FILES[@]}"; do [ "$f" = "$keep" ] && continue 2; done
 		echo "$(sha1sum < "$f" | cut -d' ' -f1) $(stat -c%s "$f") $f"
 	done)
 	if [ "$expected" != "$actual" ]; then
@@ -273,6 +284,8 @@ begin() { # user, slowed points as point=seconds
 	SCENARIO_OK=1
 	echo
 	log "=== $USER_ID ==="
+	# a run before this one on the same instance left the user
+	php occ user:delete "$USER_ID" >/dev/null 2>&1
 	OC_PASS=$(password "$USER_ID") php occ user:add --password-from-env "$USER_ID" >/dev/null
 	# the first login sets up the user's files, not to be mixed up with the import
 	notifications >/dev/null
@@ -539,6 +552,7 @@ scenario_stuck_before_update() {
 	php occ user:setting "$USER_ID" "$APP" onedrive_import_job_last_start "$(($(date +%s) - 7200))"
 	watchdog_due_now
 	cron_until_done 60
+	watchdog_off
 	check_over
 	check_folder
 	check_notification "11 files were imported from OneDrive storage. | "
@@ -552,6 +566,7 @@ scenario_lost_job() {
 	watchdog_due_now
 	remove_jobs
 	cron_until_done "$RECOVERY_DEADLINE"
+	watchdog_off
 	check_over
 	check_folder
 	check_notification "11 files were imported from OneDrive storage. | "
@@ -591,6 +606,73 @@ scenario_concurrent_cron() {
 	check_folder
 	check_notification "11 files were imported from OneDrive storage. | "
 	check_downloads
+	if grep -q "batch of $USER_ID was interrupted" "$DATADIR/nextcloud.log"; then
+		problem "a cron run took the live batch for dead"
+	fi
+	end
+}
+
+# after a kill the user writes a smaller file of their own over the cut one: it stays, and the import says it did
+# not import that file
+scenario_user_file_after_kill() {
+	begin user-file-after-kill "download:/big.bin=8"
+	if kill_cron_when KILL 120 downloading big.bin "$(size_on_drive big.bin)" 1; then
+		sleep $((LOCK_TTL + 1))
+		expire_dead_locks
+		# through the files API, as WebDAV writes it: the app's dev dependencies hold a sabre/dav that does not fit the
+		# server's, so WebDAV cannot be used here, and occ files:put does not update the file cache of a file that exists
+		php -r 'require "lib/base.php";
+			\OC_Util::setupFS($argv[1]);
+			\OCP\Server::get(\OCP\Files\IRootFolder::class)->getUserFolder($argv[1])->get("OneDrive import/big.bin")->putContent("my own corrected notes\n");' \
+			"$USER_ID" || problem "the user could not write big.bin"
+		cron_until_done "$RECOVERY_DEADLINE"
+	else
+		problem "big.bin was never caught being downloaded"
+	fi
+	check_over
+	# the user's own file, checked below
+	KEPT_FILES=(big.bin)
+	check_folder big.bin
+	KEPT_FILES=()
+	if [ "$(cat "$(target)/big.bin" 2>/dev/null)" != "my own corrected notes" ]; then
+		problem "the user's big.bin was not kept ($(stat -c%s "$(target)/big.bin" 2>/dev/null || echo no) bytes)"
+	fi
+	check_notification "10 files were imported from OneDrive storage. 1 file could not be downloaded, check the server logs for details. | Could not download: big.bin"
+	end
+}
+
+# cancelled while the walk waits for a cut file whose dead lock is still held: the cut file goes once the lock expires
+scenario_cancel_during_lock_wait() {
+	local ttl=30
+	php occ config:system:set filelocking.ttl --value "$ttl" --type integer >/dev/null
+	begin cancel-during-lock-wait "download:/big.bin=8"
+	if kill_cron_when KILL 120 downloading big.bin "$(size_on_drive big.bin)" 1; then
+		local i
+		for i in $(seq 1 20); do
+			php -f cron.php >/dev/null 2>&1
+			[ -n "$(setting "$USER_ID" onedrive_import_cut_file)" ] && break
+			sleep 1
+		done
+		[ -n "$(setting "$USER_ID" onedrive_import_cut_file)" ] || problem "the walk did not wait for the locked cut file"
+		cancel
+		for i in $(seq 1 $((ttl + 30))); do
+			php -f cron.php >/dev/null 2>&1
+			expire_dead_locks
+			[ -z "$(setting "$USER_ID" onedrive_import_cut_file)" ] && [ "$(setting "$USER_ID" onedrive_import_running)" = "0" ] && break
+			sleep 1
+		done
+	else
+		problem "big.bin was never caught being downloaded"
+	fi
+	if [ -e "$(target)/big.bin" ]; then
+		problem "the cut big.bin is still there ($(stat -c%s "$(target)/big.bin") bytes)"
+	fi
+	if [ -n "$(setting "$USER_ID" onedrive_import_cut_file)" ] || [ "$(setting "$USER_ID" onedrive_import_running)" != "0" ]; then
+		problem "still marked: cut_file=$(setting "$USER_ID" onedrive_import_cut_file) running=$(setting "$USER_ID" onedrive_import_running)"
+	fi
+	check_over
+	check_notification ""
+	php occ config:system:set filelocking.ttl --value "$LOCK_TTL" --type integer >/dev/null
 	end
 }
 
@@ -604,8 +686,10 @@ LOCK_CLEANUP_JOB=$(php occ background-job:list -c 'OCA\Files\BackgroundJob\Clean
 started=$(date +%s)
 php -f cron.php >/dev/null 2>&1
 log "first cron run done in $(($(date +%s) - started)) seconds"
+# the queued next batch must carry each case on its own, the watchdog runs only where it is the subject
+watchdog_off
 
-ALL=(download_kill download_term listing_kill end_kill poison_file two_poison no_progress cancel_only cancel_restart cancel_restart_default download_kill_default stuck_before_update lost_job concurrent_cron)
+ALL=(download_kill download_term listing_kill end_kill poison_file two_poison no_progress cancel_only cancel_restart cancel_restart_default cancel_during_lock_wait user_file_after_kill download_kill_default stuck_before_update lost_job concurrent_cron)
 if [ $# -gt 0 ]; then
 	ALL=("$@")
 fi
