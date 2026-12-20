@@ -222,7 +222,8 @@ jobs:
       - name: Start the Graph stub
         working-directory: server/
         run: |
-          php -S 127.0.0.1:8099 apps/${{ env.APP_NAME }}/tests/integration/graph-stub.php > stub.log 2>&1 &
+          # a few workers, the kill test below leaves requests hanging that would block a single one
+          PHP_CLI_SERVER_WORKERS=4 php -S 127.0.0.1:8099 apps/${{ env.APP_NAME }}/tests/integration/graph-stub.php > stub.log 2>&1 &
           for _ in $(seq 1 20); do
             curl -fs -H 'Authorization: bearer test' http://127.0.0.1:8099/v1.0/me/drive >/dev/null && break
             sleep 0.5
@@ -486,6 +487,14 @@ jobs:
             fail=1
           fi
           exit $fail
+
+      - name: Kill cron while it imports, the import has to continue on its own
+        working-directory: server/
+        run: |
+          # the step before left the drive unreachable
+          curl -fs -X POST http://127.0.0.1:8099/control/repair-drive
+          echo
+          STUB_LOG=stub.log bash apps/${{ env.APP_NAME }}/tests/integration/interrupted-import.sh
 
       - name: Show the logs on failure
         working-directory: server/
