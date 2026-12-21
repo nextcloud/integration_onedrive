@@ -496,6 +496,8 @@ class OnedriveStorageAPIService {
 		$this->config->setUserValue($userId, Application::APP_ID, 'onedrive_import_running', '1');
 		$this->config->setUserValue($userId, Application::APP_ID, 'onedrive_import_job_last_start', strval($nowTs));
 		$this->config->setUserValue($userId, Application::APP_ID, 'onedrive_import_job_process', $this->batchProcess->current());
+		// the batch says it is alive as often as this timeout asks, also when the setting changes while it runs
+		$this->config->setUserValue($userId, Application::APP_ID, 'onedrive_import_job_timeout', (string)$this->getJobTimeout());
 	}
 
 	private function isMarkedRunning(string $userId): bool {
@@ -513,7 +515,9 @@ class OnedriveStorageAPIService {
 			(int)$this->config->getUserValue($userId, Application::APP_ID, 'onedrive_import_job_last_start', '0'),
 			(int)$this->config->getUserValue($userId, Application::APP_ID, 'onedrive_import_job_heartbeat', '0'),
 		);
-		if (time() - $lastSignOfLife >= $this->getJobTimeout()) {
+		// the timeout the batch runs with, when the setting was lowered since it started
+		$timeout = max($this->getJobTimeout(), (int)$this->config->getUserValue($userId, Application::APP_ID, 'onedrive_import_job_timeout', '0'));
+		if (time() - $lastSignOfLife >= $timeout) {
 			return false;
 		}
 		return !$this->batchProcess->isGone($this->config->getUserValue($userId, Application::APP_ID, 'onedrive_import_job_process'));

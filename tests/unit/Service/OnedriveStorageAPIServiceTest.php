@@ -1150,6 +1150,49 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 		$this->assertSame('1', $this->configStore['onedrive_import_running']);
 	}
 
+	public function testABatchIsNotTakenForDeadWhenTheTimeoutIsLoweredWhileItRuns(): void {
+		// it started with the default timeout of an hour and says it is alive once a minute
+		$this->useStatefulConfig([
+			'importing_onedrive' => '1',
+			'onedrive_import_running' => '1',
+			'onedrive_import_job_last_start' => (string)(time() - 500),
+			'onedrive_import_job_heartbeat' => (string)(time() - 50),
+			'onedrive_import_job_timeout' => '3600',
+		]);
+		$this->appConfig->method('getAppValueString')->willReturnCallback(
+			static fn (string $key, string $default = '', bool $lazy = false) => $key === 'import_job_timeout' ? '40' : $default
+		);
+		$this->apiService->expects($this->never())->method('request');
+		$this->jobList->expects($this->once())->method('scheduleAfter');
+
+		$this->service->importOnedriveJob('user1');
+
+		$this->assertSame('1', $this->configStore['onedrive_import_running'], 'the live batch is left alone');
+		$this->assertSame((string)(time() - 500), $this->configStore['onedrive_import_job_last_start']);
+	}
+
+	public function testABatchNotesTheTimeoutItRunsWith(): void {
+		$this->useStatefulConfig(['importing_onedrive' => '1']);
+		$this->appConfig->method('getAppValueString')->willReturnCallback(
+			static fn (string $key, string $default = '', bool $lazy = false) => $key === 'import_job_timeout' ? '600' : $default
+		);
+		$this->apiService->method('request')->willReturn(['error' => 'stop here']);
+		$folder = $this->createUserFolderMock();
+		$folder->method('nodeExists')->willReturn(true);
+		$folder->method('get')->willReturnSelf();
+		$this->rootFolder->method('getUserFolder')->willReturn($folder);
+		$noted = null;
+		$this->beforeConfigSet = static function (string $key, string $value) use (&$noted): void {
+			if ($key === 'onedrive_import_job_timeout') {
+				$noted = $value;
+			}
+		};
+
+		$this->service->importOnedriveJob('user1');
+
+		$this->assertSame('600', $noted);
+	}
+
 	public function testABatchWhoseProcessIsGoneIsTakenOverWithoutWaitingForTheTimeout(): void {
 		// killed 10 seconds ago with the default timeout of an hour, on this machine
 		$this->statefulDriveWithTwoRootPages(200);
