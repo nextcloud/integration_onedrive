@@ -209,6 +209,7 @@ class OnedriveStorageAPIService {
 			}
 			// before the folder is looked up: a lookup of it can make the server rescan a cut file in it
 			$this->settleDeadBatchBeforeStart($userId);
+			$left = $this->settleLeftFile($userId);
 			// create root folder
 			$userFolder = $this->root->getUserFolder($userId);
 			if (!$userFolder->nodeExists($targetPath)) {
@@ -228,15 +229,10 @@ class OnedriveStorageAPIService {
 			$this->config->deleteUserValue($userId, Application::APP_ID, 'import_tree');
 			$this->config->deleteUserValue($userId, Application::APP_ID, 'onedrive_import_interruptions');
 			$this->config->deleteUserValue($userId, Application::APP_ID, 'onedrive_import_counted');
-			// a cut file the previous import left as it is, changed or locked: the new import says so when it writes
-			// into the same folder, where it meets that file, and the file is still as it was left; one the user
-			// deleted or replaced since is the walk's
-			$left = json_decode($this->config->getUserValue($userId, Application::APP_ID, 'onedrive_import_left_file'), true);
-			if (is_array($left) && is_string($left['path'] ?? null)) {
-				$leftFile = $this->fileAtNotedPath($userId, $left);
-				if ($leftFile !== null && $leftFile->getEtag() === ($left['left'] ?? null) && $this->writesIntoFolderOf($userId, $left)) {
-					$this->reportFileOnce($userId, $left['path']);
-				}
+			// a cut file the previous import left as it is, and that is still changed or locked: the new import says so
+			// when it writes into the same folder, where it meets that file
+			if ($left !== null && $this->writesIntoFolderOf($userId, $left)) {
+				$this->reportFileOnce($userId, (string)$left['path']);
 			}
 			$this->config->deleteUserValue($userId, Application::APP_ID, 'onedrive_import_left_file');
 			// last: a Start that dies before leaves no import in progress with the values of the previous one
@@ -280,33 +276,27 @@ class OnedriveStorageAPIService {
 	}
 
 	/**
-	 * Note a cut file left as it is, changed or locked, that no import counted, with its etag as it was left: the next
-	 * Start counts it while it is still so, see startImportOnedrive(). A cancelled import ends without counting what it
-	 * settles.
+	 * Note a cut file left as it is, changed or locked, that no import counted: the next Start settles it again and
+	 * counts it, see settleLeftFile(). A cancelled import ends without counting what it settles.
 	 */
 	private function noteLeftFile(string $userId, array $unfinished): void {
-		$file = $this->fileAtNotedPath($userId, $unfinished);
-		if ($file === null) {
-			return;
-		}
 		unset($unfinished['nb'], $unfinished['size']);
-		$unfinished['left'] = $file->getEtag();
 		$this->config->setUserValue($userId, Application::APP_ID, 'onedrive_import_left_file', (string)json_encode($unfinished));
 	}
 
 	/**
-	 * The file of a marker or note at its noted path, by its id from the file cache, null when it is not there.
+	 * Settle again the cut file of the left file note, see noteLeftFile(), as the file of a dead batch is: its lock
+	 * may be gone by now, and the user may have deleted, moved or replaced it. The note is deleted after the count.
+	 *
+	 * @return ?array the note, when the file is still left as it is: changed, or locked
 	 */
-	private function fileAtNotedPath(string $userId, array $unfinished): ?File {
-		if (!isset($unfinished['id'])) {
+	private function settleLeftFile(string $userId): ?array {
+		$left = json_decode($this->config->getUserValue($userId, Application::APP_ID, 'onedrive_import_left_file'), true);
+		if (!is_array($left) || !is_string($left['path'] ?? null)) {
 			return null;
 		}
-		foreach ($this->root->getByIdInPath((int)$unfinished['id'], '/' . $userId . '/files') as $node) {
-			if ($node instanceof File && $node->getPath() === $unfinished['path']) {
-				return $node;
-			}
-		}
-		return null;
+		$outcome = $this->settleUnfinishedFile($userId, $left);
+		return ($outcome === self::UNFINISHED_CHANGED || $outcome === self::UNFINISHED_LOCKED) ? $left : null;
 	}
 
 	/**

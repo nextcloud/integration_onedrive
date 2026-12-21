@@ -2582,13 +2582,18 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 			'marked, into another folder' => [false, '/Elsewhere', 0],
 			'noted while locked, into its folder' => [true, '/OneDrive import', 1],
 			'noted while locked, into another folder' => [true, '/Elsewhere', 0],
-			'marked, locked for good, into its folder' => [false, '/OneDrive import', 1, true],
-			'noted while locked, locked for good, into its folder' => [true, '/OneDrive import', 1, true],
+			'marked, locked for good, into its folder' => [false, '/OneDrive import', 1, 'stays'],
+			'noted while locked, locked for good, into its folder' => [true, '/OneDrive import', 1, 'stays'],
+			'marked, locked, unlocked and rescanned before Start' => [false, '/OneDrive import', 1, 'rescanned'],
+			'noted while locked, locked, unlocked and rescanned before Start' => [true, '/OneDrive import', 1, 'rescanned'],
+			'marked, locked, unlocked before Start' => [false, '/OneDrive import', 0, 'gone'],
+			'noted while locked, locked, unlocked before Start' => [true, '/OneDrive import', 0, 'gone'],
+			'marked, locked, unlocked before a Start whose lookups rescan' => [false, '/OneDrive import', 0, 'gone, lookups rescan'],
 		];
 	}
 
 	#[DataProvider('cutFilesTheCleanUpLeaves')]
-	public function testACutFileTheCleanUpLeavesChangedIsCountedByTheNextImportIntoItsFolder(bool $noted, string $folder, int $failed, bool $lockedForGood = false): void {
+	public function testACutFileTheCleanUpLeavesChangedIsCountedByTheNextImportIntoItsFolder(bool $noted, string $folder, int $failed, ?string $lock = null): void {
 		$this->statefulDriveWithTwoRootPages(200);
 		$this->configStore['importing_onedrive'] = '1';
 		$this->killTheBatchWhileDownloading('second-page-2.jpg');
@@ -2600,7 +2605,7 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 			$this->assertArrayHasKey('onedrive_import_cut_file', $this->configStore);
 		}
 		$this->configStore['importing_onedrive'] = '0';
-		if ($lockedForGood) {
+		if ($lock !== null) {
 			// cancelled; the lock of the cut file outlives the wait for it
 			$this->deadLocksStay = true;
 			$this->lockedFiles = ['/second-page-2.jpg'];
@@ -2615,6 +2620,16 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 		$this->service->importOnedriveJob('user1');
 		$this->assertArrayNotHasKey('onedrive_import_downloading', $this->configStore, 'the clean-up settled it');
 		$this->assertArrayNotHasKey('onedrive_import_cut_file', $this->configStore);
+		if ($lock !== null && $lock !== 'stays') {
+			// the lock goes before Start; a lookup may rescan the cut file, which the dead process wrote in part
+			$this->lockedFiles = [];
+			if ($lock === 'rescanned') {
+				$this->etags['/second-page-2.jpg'] = 'etag-rescanned';
+				$this->sizes['/second-page-2.jpg'] = 100;
+			}
+			// Start settles the file again before it looks its folder up
+			$this->lookupsRescan = $lock === 'gone, lookups rescan';
+		}
 		$this->configStore['onedrive_output_dir'] = $folder;
 		$notified = null;
 		$this->captureNotification($notified);
@@ -2622,7 +2637,7 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 		$this->service->startImportOnedrive('user1');
 		$this->runTheImportJob();
 
-		$this->assertSame([], $this->deletedFiles, 'the changed file is left as it is');
+		$this->assertSame(str_starts_with((string)$lock, 'gone') ? ['/second-page-2.jpg'] : [], $this->deletedFiles, 'only a cut file that did not change is deleted');
 		$this->assertSame($failed, $notified['nbFailed'], json_encode($notified));
 		$this->assertSame(3, $notified['nbImported'] + $notified['nbSkipped'] + $notified['nbFailed'], 'the three files of the drive, once each');
 		$this->assertArrayNotHasKey('onedrive_import_left_file', $this->configStore);
@@ -2674,6 +2689,7 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 
 	#[DataProvider('whatTheUserDoesAfterTheCleanUp')]
 	public function testANoteOfALeftFileCountsOnlyWhileTheFileIsAsItWasLeft(string $action, array $counts): void {
+		$this->listedSizes = ['second-page-2.jpg' => 200];
 		$this->statefulDriveWithTwoRootPages(200);
 		$this->configStore['importing_onedrive'] = '1';
 		$this->killTheBatchWhileDownloading('second-page-2.jpg');
@@ -2731,6 +2747,42 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 		$this->service->startImportOnedrive('user1');
 
 		$this->assertSame('1', $this->configStore['nb_failed_files'], 'the next import into the folder counts it');
+	}
+
+	public static function filesAnImportThatEndsOnAnErrorLeaves(): array {
+		return [
+			'locked, rescanned once unlocked' => [true, 1],
+			'locked, unlocked unchanged' => [false, 0],
+		];
+	}
+
+	#[DataProvider('filesAnImportThatEndsOnAnErrorLeaves')]
+	public function testAnImportThatEndsOnAnErrorNotesALockedFileItWasWriting(bool $rescanned, int $failed): void {
+		$this->statefulDriveWithTwoRootPages(200);
+		$this->configStore['importing_onedrive'] = '1';
+		// the database fails while the batch counts the file it wrote, which someone holds locked
+		$this->beforeConfigSet = function (string $key): void {
+			if ($key === 'nb_imported_files' && in_array('second-page-2.jpg', $this->downloadedFiles, true)) {
+				$this->beforeConfigSet = null;
+				$this->lockedFiles[] = '/second-page-2.jpg';
+				$this->etags['/second-page-2.jpg'] = $this->configStore['onedrive_import_downloading'] !== null ? json_decode($this->configStore['onedrive_import_downloading'], true)['etag'] : '';
+				$this->sizes['/second-page-2.jpg'] = 0;
+				throw new \RuntimeException('the database went away');
+			}
+		};
+		$this->runTheImportJob(1);
+		$this->assertArrayHasKey('onedrive_import_left_file', $this->configStore);
+		// the lock goes before the next Start
+		$this->lockedFiles = [];
+		if ($rescanned) {
+			$this->etags['/second-page-2.jpg'] = 'etag-rescanned';
+			$this->sizes['/second-page-2.jpg'] = 100;
+		}
+
+		$this->service->startImportOnedrive('user1');
+
+		$this->assertSame((string)$failed, $this->configStore['nb_failed_files']);
+		$this->assertSame($rescanned ? [] : ['/second-page-2.jpg'], $this->deletedFiles, 'a cut file that did not change is deleted');
 	}
 
 	public function testACutFileIsJudgedByTheFolderTheImportWroteItIn(): void {
