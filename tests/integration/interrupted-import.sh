@@ -17,6 +17,11 @@
 
 set -u
 
+# occ without the warnings some PHP builds print first (PCNTL functions disabled), the script parses its output
+occ() {
+	php occ --no-warnings "$@"
+}
+
 APP=integration_onedrive
 STUB=${STUB:-http://127.0.0.1:8099}
 STUB_LOG=${STUB_LOG:-stub.log}
@@ -30,10 +35,11 @@ LOCK_TTL=5
 # 1 MB batches: the drive takes three of them
 BATCH_SIZE=1000000
 
-DATADIR=$(php occ config:system:get datadirectory)
+DATADIR=$(occ config:system:get datadirectory)
 CRON_PID=
 USER_ID=
 LOG_START=0
+NC_LOG_START=0
 FAILURES=()
 # files of the folder that check_folder leaves out of the comparison
 KEPT_FILES=()
@@ -49,7 +55,7 @@ problem() {
 
 # a user setting, empty if it is not set
 setting() {
-	php occ user:setting "$1" "$APP" "$2" 2>/dev/null | grep -v '^The setting does not exist' | tail -1
+	occ user:setting "$1" "$APP" "$2" 2>/dev/null | grep -v '^The setting does not exist' | tail -1
 }
 
 target() {
@@ -87,7 +93,7 @@ importing() {
 
 # the server removes expired file locks with a job every 5 minutes, the test runs it at once
 expire_dead_locks() {
-	php occ background-job:execute "$LOCK_CLEANUP_JOB" --force-execute >/dev/null 2>&1
+	occ background-job:execute "$LOCK_CLEANUP_JOB" --force-execute >/dev/null 2>&1
 }
 
 # a queued job waits five minutes before it looks at a batch again, the test does not wait for that
@@ -117,10 +123,10 @@ watchdog_due_now() {
 # the user's import jobs are gone from the job list
 remove_jobs() {
 	local id
-	for id in $(php occ background-job:list -c 'OCA\Onedrive\BackgroundJob\ImportOnedriveJob' --output=json 2>/dev/null | php -r 'foreach (json_decode(stream_get_contents(STDIN), true) ?: [] as $j) { $a = is_string($j["argument"]) ? json_decode($j["argument"], true) : $j["argument"]; if (($a["user_id"] ?? "") === $argv[1]) echo $j["id"], "\n"; }' "$USER_ID"); do
-		echo y | php occ background-job:delete "$id" >/dev/null 2>&1
+	for id in $(occ background-job:list -c 'OCA\Onedrive\BackgroundJob\ImportOnedriveJob' --output=json 2>/dev/null | php -r 'foreach (json_decode(stream_get_contents(STDIN), true) ?: [] as $j) { $a = is_string($j["argument"]) ? json_decode($j["argument"], true) : $j["argument"]; if (($a["user_id"] ?? "") === $argv[1]) echo $j["id"], "\n"; }' "$USER_ID"); do
+		echo y | occ background-job:delete "$id" >/dev/null 2>&1
 	done
-	log "job removed: $(php occ background-job:list -c 'OCA\Onedrive\BackgroundJob\ImportOnedriveJob' 2>/dev/null | grep -c "\"user_id\":\"$USER_ID\"") left"
+	log "job removed: $(occ background-job:list -c 'OCA\Onedrive\BackgroundJob\ImportOnedriveJob' 2>/dev/null | grep -c "\"user_id\":\"$USER_ID\"") left"
 }
 
 # Run cron back to back until the condition "$@" holds, then send the cron process that is
@@ -172,6 +178,11 @@ cron_until_done() { # seconds
 	done
 	log "import still not over after $runs cron runs in $1 seconds: importing_onedrive=$(setting "$USER_ID" importing_onedrive) onedrive_import_running=$(setting "$USER_ID" onedrive_import_running)"
 	return 1
+}
+
+# the server log since the case began
+server_log() {
+	tail -n +$((NC_LOG_START + 1)) "$DATADIR/nextcloud.log"
 }
 
 # --- conditions ---------------------------------------------------------------------------
@@ -254,7 +265,7 @@ check_over() {
 		problem "the import is still in progress"
 	fi
 	local queued
-	queued=$(php occ background-job:list -c 'OCA\Onedrive\BackgroundJob\ImportOnedriveJob' 2>/dev/null | grep -c "\"user_id\":\"$USER_ID\"")
+	queued=$(occ background-job:list -c 'OCA\Onedrive\BackgroundJob\ImportOnedriveJob' 2>/dev/null | grep -c "\"user_id\":\"$USER_ID\"")
 	if [ "$queued" != "0" ]; then
 		problem "an import job is still queued"
 	fi
@@ -285,20 +296,21 @@ begin() { # user, slowed points as point=seconds
 	echo
 	log "=== $USER_ID ==="
 	# a run before this one on the same instance left the user
-	php occ user:delete "$USER_ID" >/dev/null 2>&1
-	OC_PASS=$(password "$USER_ID") php occ user:add --password-from-env "$USER_ID" >/dev/null
+	occ user:delete "$USER_ID" >/dev/null 2>&1
+	OC_PASS=$(password "$USER_ID") occ user:add --password-from-env "$USER_ID" >/dev/null
 	# the first login sets up the user's files, not to be mixed up with the import
 	notifications >/dev/null
 	ONEDRIVE_REFRESH_TOKEN=stub-refresh-token ONEDRIVE_ACCESS_TOKEN=stub-access-token \
-		php occ "$APP:setup-user" "$USER_ID" stub-user --tokens-from-env >/dev/null
+		occ "$APP:setup-user" "$USER_ID" stub-user --tokens-from-env >/dev/null
 	# the stub has no token endpoint, keep the stored token valid
-	php occ user:setting "$USER_ID" "$APP" token_expires_at "$(($(date +%s) + 86400))"
+	occ user:setting "$USER_ID" "$APP" token_expires_at "$(($(date +%s) + 86400))"
 	curl -fs "$STUB/control/use-drive?name=interrupt" >/dev/null
 	for point in "$@"; do
 		curl -fs -G "$STUB/control/slow" --data-urlencode "what=${point%=*}" --data-urlencode "seconds=${point##*=}" >/dev/null
 	done
 	LOG_START=$(wc -l < "$STUB_LOG")
-	php occ "$APP:start-import" "$USER_ID"
+	NC_LOG_START=$(wc -l < "$DATADIR/nextcloud.log" 2>/dev/null || echo 0)
+	occ "$APP:start-import" "$USER_ID"
 }
 
 end() {
@@ -419,7 +431,7 @@ scenario_no_progress() {
 	check_over
 	check_folder photos/p3.jpg photos/p4.jpg
 	check_notification "The import of your OneDrive files stopped before it was finished, check the server logs for details. | 9 files were imported from OneDrive storage."
-	if ! grep -q "import of $USER_ID stopped" "$DATADIR/nextcloud.log"; then
+	if ! server_log | grep -q "import of $USER_ID stopped"; then
 		problem "the log does not say why the import stopped"
 	fi
 	end
@@ -431,7 +443,7 @@ scenario_cancel_restart() {
 	if kill_cron_when KILL 120 downloading big.bin "$(size_on_drive big.bin)" 1; then
 		cancel
 		curl -fs -G "$STUB/control/slow" --data-urlencode "what=download:/big.bin" --data-urlencode "seconds=0" >/dev/null
-		php occ "$APP:start-import" "$USER_ID"
+		occ "$APP:start-import" "$USER_ID"
 		cron_until_done "$RECOVERY_DEADLINE"
 	else
 		problem "big.bin was never caught being downloaded"
@@ -444,21 +456,21 @@ scenario_cancel_restart() {
 
 # what the settings page sends when the import is cancelled
 cancel() {
-	php occ user:setting "$USER_ID" "$APP" importing_onedrive 0
-	php occ user:setting "$USER_ID" "$APP" last_onedrive_import_timestamp 0
-	php occ user:setting "$USER_ID" "$APP" imported_size 0
+	occ user:setting "$USER_ID" "$APP" importing_onedrive 0
+	occ user:setting "$USER_ID" "$APP" last_onedrive_import_timestamp 0
+	occ user:setting "$USER_ID" "$APP" imported_size 0
 }
 
 # the same with the default timeout of an hour: the killed process is gone, the new import does not wait for the timeout
 scenario_cancel_restart_default() {
-	php occ config:app:delete "$APP" import_job_timeout >/dev/null
+	occ config:app:delete "$APP" import_job_timeout >/dev/null
 	begin cancel-restart-default "download:/big.bin=8"
 	if kill_cron_when KILL 120 downloading big.bin "$(size_on_drive big.bin)" 1; then
 		sleep $((LOCK_TTL + 1))
 		expire_dead_locks
 		cancel
 		curl -fs -G "$STUB/control/slow" --data-urlencode "what=download:/big.bin" --data-urlencode "seconds=0" >/dev/null
-		php occ "$APP:start-import" "$USER_ID"
+		occ "$APP:start-import" "$USER_ID"
 		cron_until_done 60
 	else
 		problem "big.bin was never caught being downloaded"
@@ -466,7 +478,7 @@ scenario_cancel_restart_default() {
 	check_over
 	check_folder
 	check_notification "9 files were imported from OneDrive storage. 2 files were already there. | "
-	php occ config:app:set "$APP" import_job_timeout --value "$JOB_TIMEOUT" --lazy >/dev/null
+	occ config:app:set "$APP" import_job_timeout --value "$JOB_TIMEOUT" --lazy >/dev/null
 	end
 }
 
@@ -524,7 +536,7 @@ scenario_two_poison() {
 
 # the default timeout of an hour: the killed process is gone, so the queued job takes over as soon as it is due
 scenario_download_kill_default() {
-	php occ config:app:delete "$APP" import_job_timeout >/dev/null
+	occ config:app:delete "$APP" import_job_timeout >/dev/null
 	begin kill-download-default "download:/big.bin=8"
 	if kill_cron_when KILL 120 downloading big.bin "$(size_on_drive big.bin)" 1; then
 		sleep $((LOCK_TTL + 1))
@@ -538,25 +550,25 @@ scenario_download_kill_default() {
 	check_folder
 	check_notification "11 files were imported from OneDrive storage. | "
 	check_downloads big.bin=2
-	php occ config:app:set "$APP" import_job_timeout --value "$JOB_TIMEOUT" --lazy >/dev/null
+	occ config:app:set "$APP" import_job_timeout --value "$JOB_TIMEOUT" --lazy >/dev/null
 	end
 }
 
 # what a batch of an older version left when it was killed: marked as running for hours, no job,
 # nothing noted about its process or the file it was at
 scenario_stuck_before_update() {
-	php occ config:app:delete "$APP" import_job_timeout >/dev/null
+	occ config:app:delete "$APP" import_job_timeout >/dev/null
 	begin stuck-before-update
 	remove_jobs
-	php occ user:setting "$USER_ID" "$APP" onedrive_import_running 1
-	php occ user:setting "$USER_ID" "$APP" onedrive_import_job_last_start "$(($(date +%s) - 7200))"
+	occ user:setting "$USER_ID" "$APP" onedrive_import_running 1
+	occ user:setting "$USER_ID" "$APP" onedrive_import_job_last_start "$(($(date +%s) - 7200))"
 	watchdog_due_now
 	cron_until_done 60
 	watchdog_off
 	check_over
 	check_folder
 	check_notification "11 files were imported from OneDrive storage. | "
-	php occ config:app:set "$APP" import_job_timeout --value "$JOB_TIMEOUT" --lazy >/dev/null
+	occ config:app:set "$APP" import_job_timeout --value "$JOB_TIMEOUT" --lazy >/dev/null
 	end
 }
 
@@ -570,7 +582,7 @@ scenario_lost_job() {
 	check_over
 	check_folder
 	check_notification "11 files were imported from OneDrive storage. | "
-	if ! grep -q "import of $USER_ID had no job, it is queued again" "$DATADIR/nextcloud.log"; then
+	if ! server_log | grep -q "import of $USER_ID had no job, it is queued again"; then
 		problem "the log does not say that the job was queued again"
 	fi
 	end
@@ -606,7 +618,7 @@ scenario_concurrent_cron() {
 	check_folder
 	check_notification "11 files were imported from OneDrive storage. | "
 	check_downloads
-	if grep -q "batch of $USER_ID was interrupted" "$DATADIR/nextcloud.log"; then
+	if server_log | grep -q "batch of $USER_ID was interrupted"; then
 		problem "a cron run took the live batch for dead"
 	fi
 	end
@@ -619,8 +631,8 @@ scenario_user_file_after_kill() {
 	if kill_cron_when KILL 120 downloading big.bin "$(size_on_drive big.bin)" 1; then
 		sleep $((LOCK_TTL + 1))
 		expire_dead_locks
-		# through the files API, as WebDAV writes it: the app's dev dependencies hold a sabre/dav that does not fit the
-		# server's, so WebDAV cannot be used here, and occ files:put does not update the file cache of a file that exists
+		# through the files API, as WebDAV writes it: the app's dev dependencies hold a sabre/dav that does not fit
+		# stable34's, so WebDAV cannot be used here, and occ files:put does not update the file cache of a file that exists
 		php -r 'require "lib/base.php";
 			\OC_Util::setupFS($argv[1]);
 			\OCP\Server::get(\OCP\Files\IRootFolder::class)->getUserFolder($argv[1])->get("OneDrive import/big.bin")->putContent("my own corrected notes\n");' \
@@ -641,10 +653,39 @@ scenario_user_file_after_kill() {
 	end
 }
 
+# the file is on its way for the given time and at least this many bytes of it have arrived
+downloading_at_least() { # path, bytes, times
+	local f
+	f="$(target)/$1"
+	stub_waited "download:/$1" "$3" && [ -f "$f" ] && [ "$(stat -c%s "$f")" -ge "$2" ]
+}
+
+# filesystem_check_changes makes the server rescan a file a lookup reaches: the cut file a batch found locked is
+# settled before the walk looks it up, so that the rescan does not make it look like someone else's
+scenario_check_changes_lock_wait() {
+	local ttl=30
+	occ config:system:set filelocking.ttl --value "$ttl" --type integer >/dev/null
+	occ config:system:set filesystem_check_changes --value 1 --type integer >/dev/null
+	begin check-changes-lock-wait "download:/big.bin=8"
+	# a second or more into the download, so that the cut file on disk is newer than its entry in the file cache
+	if kill_cron_when KILL 120 downloading_at_least big.bin 600000 1; then
+		cron_until_done $((ttl + RECOVERY_DEADLINE))
+	else
+		problem "big.bin was never caught being downloaded"
+	fi
+	check_over
+	check_folder
+	check_notification "11 files were imported from OneDrive storage. | "
+	check_downloads big.bin=2
+	occ config:system:delete filesystem_check_changes >/dev/null
+	occ config:system:set filelocking.ttl --value "$LOCK_TTL" --type integer >/dev/null
+	end
+}
+
 # cancelled while the walk waits for a cut file whose dead lock is still held: the cut file goes once the lock expires
 scenario_cancel_during_lock_wait() {
 	local ttl=30
-	php occ config:system:set filelocking.ttl --value "$ttl" --type integer >/dev/null
+	occ config:system:set filelocking.ttl --value "$ttl" --type integer >/dev/null
 	begin cancel-during-lock-wait "download:/big.bin=8"
 	if kill_cron_when KILL 120 downloading big.bin "$(size_on_drive big.bin)" 1; then
 		local i
@@ -672,16 +713,16 @@ scenario_cancel_during_lock_wait() {
 	fi
 	check_over
 	check_notification ""
-	php occ config:system:set filelocking.ttl --value "$LOCK_TTL" --type integer >/dev/null
+	occ config:system:set filelocking.ttl --value "$LOCK_TTL" --type integer >/dev/null
 	end
 }
 
 # --- main ---------------------------------------------------------------------------------
 
-php occ config:app:set "$APP" import_batch_size --value "$BATCH_SIZE" --lazy >/dev/null
-php occ config:app:set "$APP" import_job_timeout --value "$JOB_TIMEOUT" --lazy >/dev/null
-php occ config:system:set filelocking.ttl --value "$LOCK_TTL" --type integer >/dev/null
-LOCK_CLEANUP_JOB=$(php occ background-job:list -c 'OCA\Files\BackgroundJob\CleanupFileLocks' --output=json | php -r 'echo json_decode(stream_get_contents(STDIN), true)[0]["id"] ?? "";')
+occ config:app:set "$APP" import_batch_size --value "$BATCH_SIZE" --lazy >/dev/null
+occ config:app:set "$APP" import_job_timeout --value "$JOB_TIMEOUT" --lazy >/dev/null
+occ config:system:set filelocking.ttl --value "$LOCK_TTL" --type integer >/dev/null
+LOCK_CLEANUP_JOB=$(occ background-job:list -c 'OCA\Files\BackgroundJob\CleanupFileLocks' --output=json | php -r 'echo json_decode(stream_get_contents(STDIN), true)[0]["id"] ?? "";')
 # the jobs a fresh instance has queued would otherwise take the first scenario's time
 started=$(date +%s)
 php -f cron.php >/dev/null 2>&1
@@ -689,18 +730,23 @@ log "first cron run done in $(($(date +%s) - started)) seconds"
 # the queued next batch must carry each case on its own, the watchdog runs only where it is the subject
 watchdog_off
 
-ALL=(download_kill download_term listing_kill end_kill poison_file two_poison no_progress cancel_only cancel_restart cancel_restart_default cancel_during_lock_wait user_file_after_kill download_kill_default stuck_before_update lost_job concurrent_cron)
+ALL=(download_kill download_term listing_kill end_kill poison_file two_poison no_progress cancel_only cancel_restart cancel_restart_default cancel_during_lock_wait check_changes_lock_wait user_file_after_kill download_kill_default stuck_before_update lost_job concurrent_cron)
 if [ $# -gt 0 ]; then
 	ALL=("$@")
 fi
 for scenario in "${ALL[@]}"; do
+	if ! declare -F "scenario_${scenario//-/_}" >/dev/null; then
+		log "FAIL there is no case $scenario"
+		FAILURES+=("$scenario")
+		continue
+	fi
 	"scenario_${scenario//-/_}"
 done
 
 curl -fs "$STUB/control/use-drive?name=default" >/dev/null
-php occ config:app:delete "$APP" import_batch_size >/dev/null
-php occ config:app:delete "$APP" import_job_timeout >/dev/null
-php occ config:system:delete filelocking.ttl >/dev/null
+occ config:app:delete "$APP" import_batch_size >/dev/null
+occ config:app:delete "$APP" import_job_timeout >/dev/null
+occ config:system:delete filelocking.ttl >/dev/null
 
 echo
 if [ ${#FAILURES[@]} -eq 0 ]; then

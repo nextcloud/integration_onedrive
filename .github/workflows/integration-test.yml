@@ -52,6 +52,8 @@ jobs:
           php-version: ${{ matrix.php-versions }}
           coverage: none
           ini-file: development
+          # some runner images disable the pcntl_* functions, occ then prints a warning first
+          ini-values: disable_functions=
           extensions: bz2, ctype, curl, dom, fileinfo, gd, iconv, intl, json, libxml, mbstring, openssl, pcntl, posix, session, simplexml, xmlreader, xmlwriter, zip, zlib, sqlite, pdo_sqlite
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -182,6 +184,8 @@ jobs:
           php-version: ${{ matrix.php-versions }}
           coverage: none
           ini-file: development
+          # some runner images disable the pcntl_* functions, occ then prints a warning first
+          ini-values: disable_functions=
           extensions: bz2, ctype, curl, dom, fileinfo, gd, iconv, intl, json, libxml, mbstring, openssl, pcntl, posix, session, simplexml, xmlreader, xmlwriter, zip, zlib, sqlite, pdo_sqlite
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
