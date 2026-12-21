@@ -52,6 +52,9 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 	/** @var array<string, string> */
 	private array $configStore = [];
 
+	/** @var ?array<string, string> the values this process read, served until the cache is cleared, as the server does */
+	private ?array $configCache = null;
+
 	/** @var string[] names of the files the target folder holds */
 	private array $existingFiles = [];
 
@@ -150,6 +153,10 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 		$lockingProvider->method('releaseLock')->willReturnCallback(function (): void {
 			$this->claimHeld = false;
 		});
+		$userConfig = $this->createMock(IUserConfig::class);
+		$userConfig->method('clearCache')->willReturnCallback(function (): void {
+			$this->configCache = null;
+		});
 		$this->service = new OnedriveStorageAPIService(
 			'integration_onedrive',
 			$this->logger,
@@ -160,7 +167,7 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 			$this->createMock(UserScopeService::class),
 			$this->apiService,
 			$this->auditLogger,
-			$this->createMock(IUserConfig::class),
+			$userConfig,
 			$lockingProvider,
 			$this->batchProcess,
 		);
@@ -174,12 +181,19 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 
 	/**
 	 * Back the IConfig mock with an array, so code doing read-increment-write
-	 * on user settings behaves like it does against the real config.
+	 * on user settings behaves like it does against the real config. As on the
+	 * server, the values are read once and served from memory until
+	 * IUserConfig::clearCache(): a write to $configStore from the test is one
+	 * by another process.
 	 */
 	private function useStatefulConfig(array $initial): void {
 		$this->configStore = $initial;
+		$this->configCache = null;
 		$this->config->method('getUserValue')->willReturnCallback(
-			fn (string $userId, string $appName, string $key, $default = '') => $this->configStore[$key] ?? $default
+			function (string $userId, string $appName, string $key, $default = '') {
+				$this->configCache ??= $this->configStore;
+				return $this->configCache[$key] ?? $default;
+			}
 		);
 		$this->config->method('setUserValue')->willReturnCallback(
 			function (string $userId, string $appName, string $key, $value): void {
@@ -187,6 +201,9 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 					($this->beforeConfigSet)($key, (string)$value);
 				}
 				$this->configStore[$key] = (string)$value;
+				if ($this->configCache !== null) {
+					$this->configCache[$key] = (string)$value;
+				}
 			}
 		);
 		$this->config->method('deleteUserValue')->willReturnCallback(
@@ -194,7 +211,7 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 				if ($this->beforeConfigDelete !== null) {
 					($this->beforeConfigDelete)($key);
 				}
-				unset($this->configStore[$key]);
+				unset($this->configStore[$key], $this->configCache[$key]);
 			}
 		);
 	}
@@ -620,7 +637,15 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 		$topFolder->method('nodeExists')->willReturn(true);
 		$topFolder->method('get')->willReturnCallback(static fn (string $path) => $folderFor($path));
 		$userFolder = $this->createUserFolderMock();
-		$userFolder->method('nodeExists')->willReturn(true);
+		$userFolder->method('nodeExists')->willReturnCallback(function (string $path): bool {
+			if (str_starts_with($path, '/Elsewhere')) {
+				return false;
+			}
+			if ($this->lookupsRescan && preg_replace('#^/(OneDrive import|Import)#', '', $path) === '') {
+				$this->rescanTheImportFolder();
+			}
+			return true;
+		});
 		$userFolder->method('getRelativePath')->willReturnCallback(
 			static fn (string $path) => str_starts_with($path, '/user1/files/') ? substr($path, strlen('/user1/files')) : null
 		);
@@ -644,7 +669,14 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 		});
 		$userFolder->method('getById')->willReturnCallback(function (int $id) {
 			$inTarget = $this->fileIds[$id] ?? null;
-			return ($inTarget !== null && in_array($inTarget, $this->existingFiles, true)) ? [$this->fileNode($inTarget, $id)] : [];
+			if ($inTarget === null || !in_array($inTarget, $this->existingFiles, true)) {
+				return [];
+			}
+			$nodes = [$this->fileNode($inTarget, $id)];
+			if ($this->alsoReachableAt !== null) {
+				array_unshift($nodes, $this->fileNode($inTarget, $id, $this->alsoReachableAt));
+			}
+			return $nodes;
 		});
 		// the server's path-by-id cache answers with a lookup of the path, which rescans the file there
 		$userFolder->method('getFirstNodeById')->willReturnCallback(function (int $id) {
