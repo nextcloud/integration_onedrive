@@ -2401,6 +2401,66 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 		$this->assertSame($meets, $method->invoke($this->service, 'user1', ['path' => '/user1/files/OneDrive import/a.jpg'] + ($target === null ? [] : ['target' => $target])));
 	}
 
+	public function testTheCleanUpLeavesTheJobWhileStartHoldsTheClaim(): void {
+		$this->statefulDriveWithTwoRootPages(200);
+		$this->configStore['importing_onedrive'] = '1';
+		$this->killTheBatchWhileDownloading('second-page-2.jpg');
+		$this->deadLocksStay = true;
+		$this->runTheImportJob(1);
+		$this->killTheBatchWhileDownloading(null);
+		$this->runTheImportJob(1);
+		$this->configStore['importing_onedrive'] = '0';
+		$this->lockedFiles = [];
+		$removed = 0;
+		$this->jobList->method('remove')->willReturnCallback(static function () use (&$removed): void {
+			$removed++;
+		});
+		// the user presses Start while the clean-up run settles the cut file: Start holds the claim from here on
+		$this->beforeConfigSet = function (string $key, string $value): void {
+			if ($key === 'onedrive_import_running' && $value === '0') {
+				$this->claimBusy = true;
+			}
+		};
+
+		$this->service->importOnedriveJob('user1');
+
+		$this->assertSame(['/second-page-2.jpg'], $this->deletedFiles);
+		$this->assertSame(0, $removed, 'the job is left to the import Start may be queueing');
+
+		// a later run finds no import in progress and nothing to settle
+		$this->beforeConfigSet = null;
+		$this->claimBusy = false;
+		$this->configStore['onedrive_import_running'] = '1';
+		$this->configStore['onedrive_import_job_last_start'] = (string)(time() - 7200);
+		$this->service->importOnedriveJob('user1');
+
+		$this->assertSame(1, $removed);
+	}
+
+	public function testAJobReadsTheBatchAgainOnceItHasTheClaim(): void {
+		$this->statefulDriveWithTwoRootPages(200);
+		$this->configStore['importing_onedrive'] = '1';
+		// another cron process starts a batch after this run's first look, and releases the claim before this run gets it
+		$this->onClaim = function (): void {
+			$this->onClaim = null;
+			$this->configStore['onedrive_import_running'] = '1';
+			$this->configStore['onedrive_import_job_last_start'] = (string)time();
+			$this->configStore['onedrive_import_job_heartbeat'] = (string)time();
+			$this->configStore['onedrive_import_job_process'] = '{"pid":4242}';
+		};
+		$this->batchProcess->method('isGone')->willReturn(false);
+		$scheduled = 0;
+		$this->jobList->method('scheduleAfter')->willReturnCallback(static function () use (&$scheduled): void {
+			$scheduled++;
+		});
+
+		$this->service->importOnedriveJob('user1');
+
+		$this->assertSame([], $this->downloadedFiles, 'no second batch');
+		$this->assertSame(1, $scheduled, 'it looks again later');
+		$this->assertSame('{"pid":4242}', $this->configStore['onedrive_import_job_process']);
+	}
+
 	public function testAnImportThatStopsCountsANotedCutFileThatChanged(): void {
 		$this->statefulDriveWithTwoRootPages(200);
 		$this->configStore['importing_onedrive'] = '1';
