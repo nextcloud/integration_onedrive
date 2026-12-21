@@ -209,22 +209,31 @@ class OnedriveStorageAPIService {
 				return ['error' => 'Impossible to create Onedrive folder'];
 			}
 		}
-		$this->config->setUserValue($userId, Application::APP_ID, 'importing_onedrive', '1');
-		$this->config->setUserValue($userId, Application::APP_ID, 'imported_size', '0');
-		$this->config->setUserValue($userId, Application::APP_ID, 'nb_imported_files', '0');
-		$this->config->setUserValue($userId, Application::APP_ID, 'nb_failed_files', '0');
-		$this->config->setUserValue($userId, Application::APP_ID, 'nb_skipped_files', '0');
-		$this->config->setUserValue($userId, Application::APP_ID, 'last_onedrive_import_timestamp', '0');
-		$this->config->deleteUserValue($userId, Application::APP_ID, 'failed_files');
-		$this->config->deleteUserValue($userId, Application::APP_ID, 'import_tree');
-		$this->config->deleteUserValue($userId, Application::APP_ID, 'onedrive_import_interruptions');
-		$this->config->deleteUserValue($userId, Application::APP_ID, 'onedrive_import_counted');
-		if ($settled !== true) {
-			// the file the dead batch was writing changed since, the new import leaves it as it is and says so
-			$this->reportFileOnce($userId, $settled);
+		// the file the dead batch was writing changed since and is left as it is: the new import says so when it
+		// writes into the folder that file is in, and meets it there
+		$reportSettled = $settled !== true && $this->isInImportFolder($userId, ['path' => $settled]);
+		// under the claim: a run cleaning up after the previous import decides under it whether to remove the job
+		if (!$this->claimBatch($userId)) {
+			return ['error' => 'The previous import is still stopping, try again in a few minutes'];
 		}
-
-		$this->jobList->add(ImportOnedriveJob::class, ['user_id' => $userId]);
+		try {
+			$this->config->setUserValue($userId, Application::APP_ID, 'importing_onedrive', '1');
+			$this->config->setUserValue($userId, Application::APP_ID, 'imported_size', '0');
+			$this->config->setUserValue($userId, Application::APP_ID, 'nb_imported_files', '0');
+			$this->config->setUserValue($userId, Application::APP_ID, 'nb_failed_files', '0');
+			$this->config->setUserValue($userId, Application::APP_ID, 'nb_skipped_files', '0');
+			$this->config->setUserValue($userId, Application::APP_ID, 'last_onedrive_import_timestamp', '0');
+			$this->config->deleteUserValue($userId, Application::APP_ID, 'failed_files');
+			$this->config->deleteUserValue($userId, Application::APP_ID, 'import_tree');
+			$this->config->deleteUserValue($userId, Application::APP_ID, 'onedrive_import_interruptions');
+			$this->config->deleteUserValue($userId, Application::APP_ID, 'onedrive_import_counted');
+			if ($reportSettled) {
+				$this->reportFileOnce($userId, $settled);
+			}
+			$this->jobList->add(ImportOnedriveJob::class, ['user_id' => $userId]);
+		} finally {
+			$this->releaseBatch($userId);
+		}
 		$this->auditLogger->log(Operation::FileImportStarted, 'OneDrive file import of user %s into %s was started', [
 			'user_id' => $userId,
 			'target_path' => $targetPath,
@@ -357,8 +366,8 @@ class OnedriveStorageAPIService {
 			$cutFileWaits = !$this->settleCutFileNote($userId, true, false);
 			if (!$fileWaits && !$cutFileWaits) {
 				$this->config->setUserValue($userId, Application::APP_ID, 'onedrive_import_running', '0');
-				// nothing is left to settle; the job stays for an import the user started meanwhile, which is decided
-				// under the claim, as Start settles under it
+				// nothing is left to settle; the job stays for an import the user started meanwhile, decided under
+				// the claim, under which Start marks its import as in progress and queues its job
 				if ($this->claimBatch($userId)) {
 					try {
 						$this->userConfig->clearCache($userId);
@@ -398,9 +407,10 @@ class OnedriveStorageAPIService {
 			$batchSize = Application::IMPORT_BATCH_SIZE;
 		}
 		$cannotGoOn = $markedRunning ? $this->countInterruption($userId, $importTreeStr, $unfinished['path'] ?? '') : null;
-		// a cut file a batch found locked is settled by its id before the walk looks up any path: with
-		// filesystem_check_changes, or on external storage, a lookup makes the server rescan it
-		$cutFileWaits = $cannotGoOn === null && !$this->settleCutFileNote($userId, true, true);
+		// a cut file a batch found locked is settled by its id before any path is looked up: with
+		// filesystem_check_changes, or on external storage, a lookup makes the server rescan it; counted only when
+		// the import goes on
+		$cutFileWaits = !$this->settleCutFileNote($userId, true, $cannotGoOn === null);
 		// looked up after the settle: with filesystem_check_changes, or on external storage, a lookup of the folder
 		// can rescan the files in it
 		$targetPath = $this->getTargetPath($userId);
@@ -756,7 +766,7 @@ class OnedriveStorageAPIService {
 				}
 				if (!($node instanceof File)) {
 					// moved away since, or replaced: not the import's any more
-					return self::UNFINISHED_FOREIGN;
+					return $this->leaveForeignFile($userId, $path);
 				}
 				$etag = $node->getEtag();
 				$size = $node->getSize();
@@ -781,7 +791,7 @@ class OnedriveStorageAPIService {
 				$own = $node instanceof File && (int)$node->getSize() === 0 && $this->isInImportFolder($userId, $unfinished);
 			}
 			if (!$own || $node === null) {
-				return self::UNFINISHED_FOREIGN;
+				return $this->leaveForeignFile($userId, $path);
 			}
 			$node->delete();
 			return self::UNFINISHED_GONE;
@@ -795,9 +805,14 @@ class OnedriveStorageAPIService {
 		}
 	}
 
+	private function leaveForeignFile(string $userId, string $path): string {
+		$this->logger->info('OneDrive import of ' . $userId . ' leaves ' . $path . ' as it is, it is not the file the import was writing any more', ['app' => Application::APP_ID]);
+		return self::UNFINISHED_FOREIGN;
+	}
+
 	/**
-	 * Whether the file of a marker or note lies in the folder the import wrote into when it created the file: the
-	 * setting can name another folder since.
+	 * Whether the file of a marker or note lies in the folder the import wrote into when it created the file, the
+	 * setting can name another folder since; without that folder noted, whether it lies in the folder of the setting.
 	 */
 	private function isInImportFolder(string $userId, array $unfinished): bool {
 		$target = $unfinished['target'] ?? null;
