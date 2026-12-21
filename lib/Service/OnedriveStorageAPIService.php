@@ -87,6 +87,9 @@ class OnedriveStorageAPIService {
 	/** How long past filelocking.ttl the import waits for the lock of a file a dead batch was writing, in seconds. */
 	private const LOCK_GRACE = 900;
 
+	/** How often Start tries to take the claim, a tenth of a second apart. */
+	private const START_CLAIM_TRIES = 10;
+
 	/** After this many interruptions in a row at the same point the import gives up on the file being downloaded, or stops. */
 	private const MAX_INTERRUPTIONS = 3;
 
@@ -185,18 +188,17 @@ class OnedriveStorageAPIService {
 	 * @return array
 	 */
 	public function startImportOnedrive(string $userId): array {
+		$this->userConfig->clearCache($userId);
 		$targetPath = $this->config->getUserValue($userId, Application::APP_ID, 'onedrive_output_dir', '/OneDrive import');
 		$targetPath = $targetPath ?: '/OneDrive import';
-
-		$this->userConfig->clearCache($userId);
 		$alreadyImporting = $this->config->getUserValue($userId, Application::APP_ID, 'importing_onedrive', '0') === '1';
 		if ($alreadyImporting) {
 			return ['targetPath' => $targetPath];
 		}
 
 		// One claim from the settle of a dead batch to the queued job: a run cleaning up after the previous import
-		// decides under it whether to remove the job, and what the settle changed is not left half done.
-		if (!$this->claimBatch($userId)) {
+		// decides under it whether to remove the job, and no other process comes in between.
+		if (!$this->claimBatchWaiting($userId)) {
 			return ['error' => 'The previous import is still stopping, try again in a few minutes'];
 		}
 		try {
@@ -217,7 +219,6 @@ class OnedriveStorageAPIService {
 					return ['error' => 'Impossible to create Onedrive folder'];
 				}
 			}
-			$this->config->setUserValue($userId, Application::APP_ID, 'importing_onedrive', '1');
 			$this->config->setUserValue($userId, Application::APP_ID, 'imported_size', '0');
 			$this->config->setUserValue($userId, Application::APP_ID, 'nb_imported_files', '0');
 			$this->config->setUserValue($userId, Application::APP_ID, 'nb_failed_files', '0');
@@ -232,6 +233,8 @@ class OnedriveStorageAPIService {
 			if (is_array($settled) && $this->writesIntoFolderOf($userId, $settled)) {
 				$this->reportFileOnce($userId, (string)$settled['path']);
 			}
+			// last: a Start that dies before leaves no import in progress with the values of the previous one
+			$this->config->setUserValue($userId, Application::APP_ID, 'importing_onedrive', '1');
 			$this->jobList->add(ImportOnedriveJob::class, ['user_id' => $userId]);
 		} finally {
 			$this->releaseBatch($userId);
@@ -573,6 +576,20 @@ class OnedriveStorageAPIService {
 		} catch (LockedException) {
 			return false;
 		}
+	}
+
+	/**
+	 * The claim for Start, which waits a moment for it: another Start (a double click) or a run of the job holds it for
+	 * a short time.
+	 */
+	private function claimBatchWaiting(string $userId): bool {
+		for ($try = 1; !$this->claimBatch($userId); $try++) {
+			if ($try === self::START_CLAIM_TRIES) {
+				return false;
+			}
+			usleep(100000);
+		}
+		return true;
 	}
 
 	private function releaseBatch(string $userId): void {

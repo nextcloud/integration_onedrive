@@ -124,6 +124,12 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 	/** Whether another process holds the batch claim of the locking provider. */
 	private bool $claimBusy = false;
 
+	/** For how many more tries another process holds the batch claim. */
+	private int $claimBusyFor = 0;
+
+	/** How often a process tried to take the batch claim. */
+	private int $claimTries = 0;
+
 	/** Whether the batch claim of the locking provider is held right now. */
 	private bool $claimHeld = false;
 
@@ -154,7 +160,8 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 		$this->batchProcess = $this->createMock(BatchProcessService::class);
 		$lockingProvider = $this->createMock(ILockingProvider::class);
 		$lockingProvider->method('acquireLock')->willReturnCallback(function (string $path): void {
-			if ($this->claimBusy) {
+			$this->claimTries++;
+			if ($this->claimBusy || $this->claimBusyFor-- > 0) {
 				throw new LockedException($path);
 			}
 			$this->claimHeld = true;
@@ -2077,7 +2084,8 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 
 		$this->runTheImportJob();
 
-		$this->assertSame(3, $notified['nbImported'] + $notified['nbSkipped'] + $notified['nbFailed'], 'three files on the drive: ' . json_encode($notified));
+		// the file the cancelled import brought is already there; the noted one, complete, counts as imported
+		$this->assertSame(['nbImported' => 2, 'nbFailed' => 0, 'nbSkipped' => 1], array_intersect_key($notified, ['nbImported' => 0, 'nbFailed' => 0, 'nbSkipped' => 0]), 'three files on the drive, once each');
 	}
 
 	public function testAnImportThatIsOverStaysQueuedWhileItsCutFileIsSettled(): void {
@@ -2228,6 +2236,8 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 		$this->sizes['/second-page-2.jpg'] = 100;
 		$this->configStore['importing_onedrive'] = '0';
 		$this->configStore['onedrive_output_dir'] = $folder;
+		$this->auditLogger->expects($this->once())->method('log')
+			->with($this->anything(), $this->anything(), $this->callback(static fn (array $values) => $values['target_path'] === $folder));
 
 		$this->service->startImportOnedrive('user1');
 
@@ -2388,6 +2398,7 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 			'the root, above the folder of the file' => ['/user1/files/OneDrive import', '/', false],
 			'a shared folder, replaced with the root' => ['/user1/files/OneDrive import', '/Shared', false],
 			'the root, the folder of the file' => ['/user1/files', '/', true],
+			'a shared folder, replaced with the root, the folder of the file' => ['/user1/files', '/Shared', true],
 			'no folder noted' => [null, '/Elsewhere', true],
 		];
 	}
@@ -2530,6 +2541,39 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 		$this->assertArrayNotHasKey('onedrive_import_downloading', $this->configStore);
 		$this->assertSame([], $this->deletedFiles, 'the changed file is left as it is');
 		$this->assertSame('0', $this->configStore['nb_failed_files'], 'an import into the root does not meet it');
+	}
+
+	public function testStartWaitsAMomentForAClaimHeldByAnotherRequest(): void {
+		$this->useStatefulConfig([]);
+		$userFolder = $this->createUserFolderMock();
+		$userFolder->method('nodeExists')->willReturn(false);
+		$this->rootFolder->method('getUserFolder')->willReturn($userFolder);
+		// a double click: the first request holds the claim for a few tenths of a second
+		$this->claimBusyFor = 3;
+		$this->jobList->expects($this->once())->method('add');
+
+		$this->assertSame(['targetPath' => '/OneDrive import'], $this->service->startImportOnedrive('user1'));
+		$this->assertSame('1', $this->configStore['importing_onedrive']);
+	}
+
+	public function testAStartThatDiesHalfWayLeavesNoImportInProgress(): void {
+		$this->useStatefulConfig(['import_tree' => '{"/sub":"todo"}', 'onedrive_import_counted' => '["/user1/files/OneDrive import/x.jpg"]']);
+		$userFolder = $this->createUserFolderMock();
+		$userFolder->method('nodeExists')->willReturn(false);
+		$this->rootFolder->method('getUserFolder')->willReturn($userFolder);
+		$this->beforeConfigDelete = static function (string $key): void {
+			if ($key === 'import_tree') {
+				throw new KilledBatch();
+			}
+		};
+
+		try {
+			$this->service->startImportOnedrive('user1');
+		} catch (KilledBatch) {
+		}
+
+		$this->assertNotSame('1', $this->configStore['importing_onedrive'] ?? '0', 'no import goes on with the tree of the previous one');
+		$this->assertSame('{"/sub":"todo"}', $this->configStore['import_tree']);
 	}
 
 	public function testACutFileIsJudgedByTheFolderTheImportWroteItIn(): void {
@@ -2848,8 +2892,11 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 		$this->rootFolder->method('getUserFolder')->willReturn($userFolder);
 		$this->claimBusy = true;
 		$this->jobList->expects($this->never())->method('add');
+		$started = microtime(true);
 
-		$this->assertArrayHasKey('error', $this->service->startImportOnedrive('user1'));
+		$this->assertSame(['error' => 'The previous import is still stopping, try again in a few minutes'], $this->service->startImportOnedrive('user1'));
+		$this->assertSame(10, $this->claimTries, 'Start tries for about a second, then answers');
+		$this->assertLessThan(2.0, microtime(true) - $started);
 
 		$this->assertArrayNotHasKey('importing_onedrive', $this->configStore);
 		$this->assertSame('7', $this->configStore['nb_imported_files'], 'the counters of the dead batch are settled before a new import starts');
