@@ -2593,7 +2593,7 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 	}
 
 	#[DataProvider('cutFilesTheCleanUpLeaves')]
-	public function testACutFileTheCleanUpLeavesChangedIsCountedByTheNextImportIntoItsFolder(bool $noted, string $folder, int $failed, ?string $lock = null): void {
+	public function testTheNextStartSettlesACutFileTheCleanUpLeaves(bool $noted, string $folder, int $failed, ?string $lock = null): void {
 		$this->statefulDriveWithTwoRootPages(200);
 		$this->configStore['importing_onedrive'] = '1';
 		$this->killTheBatchWhileDownloading('second-page-2.jpg');

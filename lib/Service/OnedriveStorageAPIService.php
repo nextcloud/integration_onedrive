@@ -276,8 +276,9 @@ class OnedriveStorageAPIService {
 	}
 
 	/**
-	 * Note a cut file left as it is, changed or locked, that no import counted: the next Start settles it again and
-	 * counts it, see settleLeftFile(). A cancelled import ends without counting what it settles.
+	 * Note a cut file left as it is, changed or locked, that no import counted: the next Start settles it again, see
+	 * settleLeftFile(), and counts it when the file is still changed or locked and the new import writes into its
+	 * folder. A cancelled import ends without counting what it settles.
 	 */
 	private function noteLeftFile(string $userId, array $unfinished): void {
 		unset($unfinished['nb'], $unfinished['size']);
@@ -840,6 +841,7 @@ class OnedriveStorageAPIService {
 			if (!$own || $node === null) {
 				return $this->leaveForeignFile($userId, $path);
 			}
+			$this->logger->info('OneDrive import of ' . $userId . ' deletes ' . $path . ', which it cut', ['app' => Application::APP_ID]);
 			$node->delete();
 			return self::UNFINISHED_GONE;
 		} catch (NotFoundException) {

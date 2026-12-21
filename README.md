@@ -30,7 +30,7 @@ A killed import batch is taken over where it stopped. The queued next run looks 
 occ config:app:set integration_onedrive import_job_timeout --value 1800 --lazy
 ```
 
-Keep it well above how long a single request to OneDrive can go unanswered: 30 seconds, and when OneDrive throttles the import, the waits it asks for between up to three retries, which can add minutes. A batch that is still working but shows no sign of life for longer counts as dead, and a second one starts next to it. A running batch is judged by the larger of the setting and the value it started with: a lower value applies to the batches that start after the change, a higher one at once.
+Keep it well above how long a single request to OneDrive can go unanswered: 30 seconds for each attempt, and when OneDrive answers that it throttles the import or is unavailable, up to three more attempts, each after the wait it asks for. That can add minutes. A batch that is still working but shows no sign of life for longer counts as dead, and a second one starts next to it. A running batch is judged by the larger of the setting and the value it started with: a lower value applies to the batches that start after the change, a higher one at once.
 
 ### Audit log
 

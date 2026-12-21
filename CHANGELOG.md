@@ -17,7 +17,7 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 ### Fixed
 
 - Count the files of every folder an import batch continues
-- Continue a files import on its own after a batch was killed, and download the file it was cutting again unless it changed since
+- Continue a files import on its own after a batch was killed, and download the file it was cutting again unless it changed since or stays locked
 
 ## 3.7.0 - 2026-12-09
 
