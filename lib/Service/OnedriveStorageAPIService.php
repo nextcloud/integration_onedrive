@@ -133,7 +133,6 @@ class OnedriveStorageAPIService {
 	/** @var list<string> the files the import gave up on, see MAX_INTERRUPTIONS */
 	private array $givenUpFiles = [];
 
-
 	/**
 	 * Service to make requests to Onedrive API
 	 */
