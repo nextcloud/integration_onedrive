@@ -1525,6 +1525,68 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 		$this->assertSame('0', $this->configStore['importing_onedrive']);
 	}
 
+	public static function cutFilesTheWalkLeavesLocked(): array {
+		return [
+			'unlocked and unchanged by then' => ['unlocked', '/OneDrive import', 0, true],
+			'unlocked and rescanned by then' => ['rescanned', '/OneDrive import', 1, false],
+			'still locked' => ['locked', '/OneDrive import', 1, false],
+			'unlocked and unchanged, into another folder' => ['unlocked', '/Elsewhere', 0, true],
+		];
+	}
+
+	/**
+	 * The walk gives up on a cut file that stays locked: the import counts it as one it could not download, and the
+	 * next Start settles it again, as the file may turn out unchanged once unlocked.
+	 */
+	#[DataProvider('cutFilesTheWalkLeavesLocked')]
+	public function testACutFileTheWalkLeavesLockedIsSettledByTheNextStart(string $state, string $folder, int $failed, bool $deleted): void {
+		$this->statefulDriveWithTwoRootPages(200);
+		$this->configStore['importing_onedrive'] = '1';
+		$this->killTheBatchWhileDownloading('second-page-2.jpg');
+		$this->deadLocksStay = true;
+		$this->runTheImportJob(1);
+		$this->killTheBatchWhileDownloading(null);
+		// locked for longer than a dead process's lock can last
+		$unfinished = json_decode($this->configStore['onedrive_import_downloading'], true);
+		$unfinished['since'] = time() - 7200;
+		$this->configStore['onedrive_import_downloading'] = json_encode($unfinished);
+		$first = null;
+		$this->captureNotification($first);
+		$this->runTheImportJob();
+		$this->assertSame(1, $first['nbFailed'], json_encode($first));
+		$this->assertSame([], $this->deletedFiles);
+		$this->assertArrayHasKey('onedrive_import_left_file', $this->configStore, 'the file is noted for the next Start');
+		$infos = [];
+		$this->logger->method('info')->willReturnCallback(static function (string $message) use (&$infos): void {
+			$infos[] = $message;
+		});
+		if ($state !== 'locked') {
+			$this->lockedFiles = [];
+			$this->deadLocksStay = false;
+		}
+		if ($state === 'rescanned') {
+			$this->etags['/second-page-2.jpg'] = 'etag-rescanned';
+			$this->sizes['/second-page-2.jpg'] = 100;
+		}
+		$this->configStore['onedrive_output_dir'] = $folder;
+		$this->downloadedFiles = [];
+		$notified = null;
+		$this->captureNotification($notified);
+
+		$this->service->startImportOnedrive('user1');
+		$this->runTheImportJob();
+
+		$this->assertSame($deleted ? ['/second-page-2.jpg'] : [], $this->deletedFiles);
+		$this->assertSame($failed, $notified['nbFailed'], json_encode($notified));
+		$this->assertSame(3, $notified['nbImported'] + $notified['nbSkipped'] + $notified['nbFailed'], 'the three files of the drive, once each');
+		if ($folder === '/OneDrive import') {
+			$this->assertSame($deleted, in_array('second-page-2.jpg', $this->downloadedFiles, true), 'downloaded again only once deleted');
+		}
+		$deletions = array_values(array_filter($infos, static fn (string $m): bool => str_contains($m, ' deleted ')));
+		$this->assertSame($deleted ? ['OneDrive import of user1 deleted /user1/files/OneDrive import/second-page-2.jpg, which it cut'] : [], $deletions, 'logged once deleted, and only then');
+		$this->assertArrayNotHasKey('onedrive_import_left_file', $this->configStore);
+	}
+
 	public function testAFileTheUserReplacedAfterAKillIsLeftAlone(): void {
 		$this->statefulDriveWithTwoRootPages(200);
 		$this->configStore['importing_onedrive'] = '1';
@@ -1806,6 +1868,7 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 		$this->assertSame([], $this->deletedFiles);
 		$this->assertCount(1, array_keys($this->downloadedFiles, 'second-page-2.jpg'));
 		$this->assertArrayNotHasKey('onedrive_import_cut_file', $this->configStore);
+		$this->assertArrayNotHasKey('onedrive_import_left_file', $this->configStore, 'the import that wrote it counted it, the next import does not');
 	}
 
 	public function testACutFileFoundLockedAndWrittenToTheEndIsCountedAsImported(): void {

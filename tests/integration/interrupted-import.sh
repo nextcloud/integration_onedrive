@@ -231,6 +231,11 @@ notifications() { # "subject | message", one line per notification of the app
 		}'
 }
 
+clear_notifications() {
+	curl -fs -X DELETE -u "$USER_ID:$(password "$USER_ID")" -H 'OCS-APIRequest: true' \
+		"$NC_URL/ocs/v2.php/apps/notifications/api/v2/notifications" >/dev/null
+}
+
 check_folder() { # paths of the drive that must not be in the folder
 	local expected actual
 	expected=$(manifest | while read -r sha size path; do
@@ -759,7 +764,8 @@ scenario_cancel_scan_start() {
 # cancelled after a kill, and the cut file stays locked through the whole lock wait of the run that cleans up (its
 # marker is moved back for that, the wait is filelocking.ttl and fifteen minutes): the clean-up leaves the file as it
 # is and notes it. The next Start settles it again once the lock is gone: rescanned, the file is changed and counted as
-# one that could not be downloaded; not rescanned, it is deleted and downloaded again
+# one that could not be downloaded; not rescanned, it is deleted and downloaded again, also where Start's own lookup of
+# its folder would rescan it (filesystem_check_changes, the folder changed on disk): Start settles it before
 scenario_locked_left_scanned() {
 	locked_left scanned
 }
@@ -768,7 +774,11 @@ scenario_locked_left_unscanned() {
 	locked_left unscanned
 }
 
-locked_left() { # scanned or unscanned
+scenario_locked_left_lookup() {
+	locked_left lookup
+}
+
+locked_left() { # scanned, unscanned or lookup
 	local ttl=30 i
 	occ config:system:set filelocking.ttl --value "$ttl" --type integer >/dev/null
 	begin "locked-left-$1" "download:/big.bin=8"
@@ -788,9 +798,13 @@ locked_left() { # scanned or unscanned
 		expire_dead_locks
 		if [ "$1" = scanned ]; then
 			occ files:scan --path="$USER_ID/files/OneDrive import" >/dev/null
+		elif [ "$1" = lookup ]; then
+			touch "$(target)"
+			occ config:system:set filesystem_check_changes --value 1 --type integer >/dev/null
 		fi
 		curl -fs -G "$STUB/control/slow" --data-urlencode "what=download:/big.bin" --data-urlencode "seconds=0" >/dev/null
 		occ "$APP:start-import" "$USER_ID"
+		occ config:system:delete filesystem_check_changes >/dev/null
 		cron_until_done "$RECOVERY_DEADLINE"
 	else
 		problem "big.bin was never caught being downloaded"
@@ -817,6 +831,48 @@ locked_left() { # scanned or unscanned
 	end
 }
 
+# the walk gives up on a cut file that stays locked through its lock wait (the note is moved back for that): the import
+# counts it as one it could not download. Once the lock is gone, the next import into the folder finds it unchanged,
+# deletes it and downloads it again
+scenario_walk_locked_left() {
+	local ttl=30 i
+	occ config:system:set filelocking.ttl --value "$ttl" --type integer >/dev/null
+	begin walk-locked-left "download:/big.bin=8"
+	if kill_cron_when KILL 120 downloading_at_least big.bin 600000 1; then
+		jobs_due_now
+		for i in $(seq 1 10); do
+			php -f cron.php >/dev/null 2>&1
+			[ -n "$(setting "$USER_ID" onedrive_import_cut_file)" ] && break
+			sleep 1
+		done
+		[ -n "$(setting "$USER_ID" onedrive_import_cut_file)" ] || problem "the walk did not wait for the locked cut file"
+		occ user:setting "$USER_ID" "$APP" onedrive_import_cut_file "$(setting "$USER_ID" onedrive_import_cut_file \
+			| php -r '$m = json_decode(stream_get_contents(STDIN), true); $m["since"] -= $argv[1] + 901; echo json_encode($m);' "$ttl")"
+		curl -fs -G "$STUB/control/slow" --data-urlencode "what=download:/big.bin" --data-urlencode "seconds=0" >/dev/null
+		jobs_due_now
+		php -f cron.php >/dev/null 2>&1
+		[ -n "$(setting "$USER_ID" onedrive_import_left_file)" ] || problem "the walk noted no file it left"
+		cron_until_done "$RECOVERY_DEADLINE"
+		check_notification "10 files were imported from OneDrive storage. 1 file could not be downloaded, check the server logs for details. | Could not download: big.bin"
+		clear_notifications
+		sleep $((ttl + 1))
+		expire_dead_locks
+		# one batch: a batch that stops inside a page does not count the files of that page it found already there
+		occ config:app:set "$APP" import_batch_size --value $((BATCH_SIZE * 100)) --lazy >/dev/null
+		occ "$APP:start-import" "$USER_ID"
+		cron_until_done "$RECOVERY_DEADLINE"
+		occ config:app:set "$APP" import_batch_size --value "$BATCH_SIZE" --lazy >/dev/null
+	else
+		problem "big.bin was never caught being downloaded"
+	fi
+	check_over
+	check_folder
+	check_downloads big.bin=2
+	check_notification "1 file was imported from OneDrive storage. 10 files were already there. | "
+	occ config:system:set filelocking.ttl --value "$LOCK_TTL" --type integer >/dev/null
+	end
+}
+
 # --- main ---------------------------------------------------------------------------------
 
 occ config:app:set "$APP" import_batch_size --value "$BATCH_SIZE" --lazy >/dev/null
@@ -830,7 +886,7 @@ log "first cron run done in $(($(date +%s) - started)) seconds"
 # the queued next batch must carry each case on its own, the watchdog runs only where it is the subject
 watchdog_off
 
-ALL=(download_kill download_term listing_kill end_kill poison_file two_poison no_progress cancel_only cancel_restart cancel_restart_default cancel_during_lock_wait check_changes_lock_wait cancel_scan_start locked_left_scanned locked_left_unscanned user_file_after_kill download_kill_default stuck_before_update lost_job concurrent_cron)
+ALL=(download_kill download_term listing_kill end_kill poison_file two_poison no_progress cancel_only cancel_restart cancel_restart_default cancel_during_lock_wait check_changes_lock_wait cancel_scan_start locked_left_scanned locked_left_unscanned locked_left_lookup walk_locked_left user_file_after_kill download_kill_default stuck_before_update lost_job concurrent_cron)
 if [ $# -gt 0 ]; then
 	ALL=("$@")
 fi

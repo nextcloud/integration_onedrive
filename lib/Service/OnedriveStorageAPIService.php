@@ -277,7 +277,7 @@ class OnedriveStorageAPIService {
 
 	/**
 	 * Note a cut file left as it is, changed or locked, that no import counted: the next Start settles it again, see
-	 * settleLeftFile(), and counts it when the file is still changed or locked and the new import writes into its
+	 * settleLeftFile(), and counts it when the file is changed or locked by then and the new import writes into its
 	 * folder. A cancelled import ends without counting what it settles.
 	 */
 	private function noteLeftFile(string $userId, array $unfinished): void {
@@ -713,7 +713,8 @@ class OnedriveStorageAPIService {
 	 * @param bool $wait whether a locked file keeps the note until it can be settled
 	 * @param bool $report whether the import in progress counts the file, see writesIntoFolderOf(): as imported when it
 	 *                     is complete, as one it could not download when it is left as it is; without, a file left as
-	 *                     it is is noted for the next Start, see noteLeftFile()
+	 *                     it is is noted for the next Start, see noteLeftFile(), and a file left locked is noted also
+	 *                     with it: once unlocked, it may turn out unchanged, and is the next import's to download
 	 * @return bool false while $wait and that file is locked by someone else
 	 */
 	private function settleCutFileNote(string $userId, bool $wait, bool $report): bool {
@@ -728,7 +729,7 @@ class OnedriveStorageAPIService {
 				$this->logger->warning('OneDrive import of ' . $userId . ' leaves ' . $cutFile['path'] . ' cut, it stays locked', ['app' => Application::APP_ID]);
 			}
 			$left = $outcome === self::UNFINISHED_LOCKED || $outcome === self::UNFINISHED_CHANGED;
-			if (!$report && $left) {
+			if ($left && (!$report || $outcome === self::UNFINISHED_LOCKED)) {
 				$this->noteLeftFile($userId, $cutFile);
 			}
 			// looked up after the settle
@@ -841,8 +842,8 @@ class OnedriveStorageAPIService {
 			if (!$own || $node === null) {
 				return $this->leaveForeignFile($userId, $path);
 			}
-			$this->logger->info('OneDrive import of ' . $userId . ' deletes ' . $path . ', which it cut', ['app' => Application::APP_ID]);
 			$node->delete();
+			$this->logger->info('OneDrive import of ' . $userId . ' deleted ' . $path . ', which it cut', ['app' => Application::APP_ID]);
 			return self::UNFINISHED_GONE;
 		} catch (NotFoundException) {
 			return self::UNFINISHED_GONE;
