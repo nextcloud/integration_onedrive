@@ -197,9 +197,9 @@ class OnedriveStorageAPIService {
 		}
 
 		// One claim from the settle of a dead batch to the queued job: a run cleaning up after the previous import
-		// decides under it whether to remove the job, and no other process comes in between.
+		// decides under it whether to remove the job, and no run of the job or other Start comes in between.
 		if (!$this->claimBatchWaiting($userId)) {
-			return ['error' => 'The previous import is still stopping, try again in a few minutes'];
+			return ['error' => 'The previous import is still stopping, try again later'];
 		}
 		try {
 			$this->userConfig->clearCache($userId);
@@ -208,7 +208,7 @@ class OnedriveStorageAPIService {
 				return ['targetPath' => $targetPath];
 			}
 			// before the folder is looked up: a lookup of it can make the server rescan a cut file in it
-			$settled = $this->settleDeadBatchBeforeStart($userId);
+			$this->settleDeadBatchBeforeStart($userId);
 			// create root folder
 			$userFolder = $this->root->getUserFolder($userId);
 			if (!$userFolder->nodeExists($targetPath)) {
@@ -228,11 +228,13 @@ class OnedriveStorageAPIService {
 			$this->config->deleteUserValue($userId, Application::APP_ID, 'import_tree');
 			$this->config->deleteUserValue($userId, Application::APP_ID, 'onedrive_import_interruptions');
 			$this->config->deleteUserValue($userId, Application::APP_ID, 'onedrive_import_counted');
-			// the file the dead batch was writing changed since and is left as it is: the new import says so when it
-			// writes into the same folder, where it meets that file
-			if (is_array($settled) && $this->writesIntoFolderOf($userId, $settled)) {
-				$this->reportFileOnce($userId, (string)$settled['path']);
+			// a cut file the previous import left as it is, changed or locked: the new import says so when it writes
+			// into the same folder, where it meets that file
+			$left = json_decode($this->config->getUserValue($userId, Application::APP_ID, 'onedrive_import_left_file'), true);
+			if (is_array($left) && is_string($left['path'] ?? null) && $this->writesIntoFolderOf($userId, $left)) {
+				$this->reportFileOnce($userId, $left['path']);
 			}
+			$this->config->deleteUserValue($userId, Application::APP_ID, 'onedrive_import_left_file');
 			// last: a Start that dies before leaves no import in progress with the values of the previous one
 			$this->config->setUserValue($userId, Application::APP_ID, 'importing_onedrive', '1');
 			$this->jobList->add(ImportOnedriveJob::class, ['user_id' => $userId]);
@@ -248,19 +250,16 @@ class OnedriveStorageAPIService {
 
 	/**
 	 * Clean up after a dead batch of the previous import, leaving a live one alone. Called under the claim.
-	 *
-	 * @return true|array the marker of the file the dead batch was writing when that file changed since, see
-	 *                    getUnfinishedDownload(), true otherwise
 	 */
-	private function settleDeadBatchBeforeStart(string $userId): bool|array {
+	private function settleDeadBatchBeforeStart(string $userId): void {
 		if (!$this->isMarkedRunning($userId)) {
-			return true;
+			return;
 		}
 		if ($this->isBatchAlive($userId)) {
 			// alive, or dead where this process cannot see it (cron in another container): the counters of the
 			// previous import must not come back into the new one when a later batch settles its file
 			$this->forgetCountersOfUnfinishedDownload($userId);
-			return true;
+			return;
 		}
 		$unfinished = $this->getUnfinishedDownload($userId);
 		if ($unfinished !== null) {
@@ -268,11 +267,21 @@ class OnedriveStorageAPIService {
 			unset($unfinished['nb'], $unfinished['size']);
 		}
 		try {
-			$outcome = $this->settleDeadBatchFile($userId, $unfinished, false);
+			if ($this->settleDeadBatchFile($userId, $unfinished, false) === self::UNFINISHED_CHANGED && $unfinished !== null) {
+				$this->noteLeftFile($userId, $unfinished);
+			}
 		} finally {
 			$this->config->setUserValue($userId, Application::APP_ID, 'onedrive_import_running', '0');
 		}
-		return ($outcome === self::UNFINISHED_CHANGED && $unfinished !== null) ? $unfinished : true;
+	}
+
+	/**
+	 * Note a cut file left as it is, changed or locked, that no import counted: the next Start counts it, see
+	 * startImportOnedrive(). A cancelled import ends without counting what it settles.
+	 */
+	private function noteLeftFile(string $userId, array $unfinished): void {
+		unset($unfinished['nb'], $unfinished['size']);
+		$this->config->setUserValue($userId, Application::APP_ID, 'onedrive_import_left_file', (string)json_encode($unfinished));
 	}
 
 	/**
@@ -665,8 +674,11 @@ class OnedriveStorageAPIService {
 					$this->addCountedFile($userId, (string)$unfinished['path']);
 				}
 			}
-			if ($locked && $importOver) {
-				$this->logger->warning('OneDrive import of ' . $userId . ' leaves ' . $unfinished['path'] . ' cut, it stays locked', ['app' => Application::APP_ID]);
+			if ($importOver && ($locked || $outcome === self::UNFINISHED_CHANGED)) {
+				if ($locked) {
+					$this->logger->warning('OneDrive import of ' . $userId . ' leaves ' . $unfinished['path'] . ' cut, it stays locked', ['app' => Application::APP_ID]);
+				}
+				$this->noteLeftFile($userId, $unfinished);
 			} elseif ($locked) {
 				unset($unfinished['nb'], $unfinished['size']);
 				$this->config->setUserValue($userId, Application::APP_ID, 'onedrive_import_cut_file', (string)json_encode($unfinished));
@@ -681,7 +693,8 @@ class OnedriveStorageAPIService {
 	 *
 	 * @param bool $wait whether a locked file keeps the note until it can be settled
 	 * @param bool $report whether the import in progress counts the file, see writesIntoFolderOf(): as imported when it
-	 *                     is complete, as one it could not download when it is left as it is
+	 *                     is complete, as one it could not download when it is left as it is; without, a file left as
+	 *                     it is is noted for the next Start, see noteLeftFile()
 	 * @return bool false while $wait and that file is locked by someone else
 	 */
 	private function settleCutFileNote(string $userId, bool $wait, bool $report): bool {
@@ -695,13 +708,17 @@ class OnedriveStorageAPIService {
 				}
 				$this->logger->warning('OneDrive import of ' . $userId . ' leaves ' . $cutFile['path'] . ' cut, it stays locked', ['app' => Application::APP_ID]);
 			}
+			$left = $outcome === self::UNFINISHED_LOCKED || $outcome === self::UNFINISHED_CHANGED;
+			if (!$report && $left) {
+				$this->noteLeftFile($userId, $cutFile);
+			}
 			// looked up after the settle
 			$report = $report && $this->writesIntoFolderOf($userId, $cutFile);
 			if ($report && $outcome === self::UNFINISHED_COMPLETE && $this->addCountedFile($userId, $cutFile['path'])) {
 				// this import wrote it to the end
 				$this->config->setUserValue($userId, Application::APP_ID, 'imported_size', (string)((float)$this->config->getUserValue($userId, Application::APP_ID, 'imported_size', '0') + (float)($cutFile['expect'] ?? 0)));
 				$this->config->setUserValue($userId, Application::APP_ID, 'nb_imported_files', (string)((int)$this->config->getUserValue($userId, Application::APP_ID, 'nb_imported_files', '0') + 1));
-			} elseif ($report && ($outcome === self::UNFINISHED_LOCKED || $outcome === self::UNFINISHED_CHANGED)) {
+			} elseif ($report && $left) {
 				$this->reportFileOnce($userId, $cutFile['path']);
 			}
 		}

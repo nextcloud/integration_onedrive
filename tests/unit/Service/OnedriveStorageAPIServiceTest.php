@@ -2576,6 +2576,92 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 		$this->assertSame('{"/sub":"todo"}', $this->configStore['import_tree']);
 	}
 
+	public static function cutFilesTheCleanUpLeaves(): array {
+		return [
+			'marked, into its folder' => [false, '/OneDrive import', 1],
+			'marked, into another folder' => [false, '/Elsewhere', 0],
+			'noted while locked, into its folder' => [true, '/OneDrive import', 1],
+			'noted while locked, into another folder' => [true, '/Elsewhere', 0],
+			'marked, locked for good, into its folder' => [false, '/OneDrive import', 1, true],
+			'noted while locked, locked for good, into its folder' => [true, '/OneDrive import', 1, true],
+		];
+	}
+
+	#[DataProvider('cutFilesTheCleanUpLeaves')]
+	public function testACutFileTheCleanUpLeavesChangedIsCountedByTheNextImportIntoItsFolder(bool $noted, string $folder, int $failed, bool $lockedForGood = false): void {
+		$this->statefulDriveWithTwoRootPages(200);
+		$this->configStore['importing_onedrive'] = '1';
+		$this->killTheBatchWhileDownloading('second-page-2.jpg');
+		$this->deadLocksStay = $noted;
+		$this->runTheImportJob(1);
+		$this->killTheBatchWhileDownloading(null);
+		if ($noted) {
+			$this->runTheImportJob(1);
+			$this->assertArrayHasKey('onedrive_import_cut_file', $this->configStore);
+		}
+		$this->configStore['importing_onedrive'] = '0';
+		if ($lockedForGood) {
+			// cancelled; the lock of the cut file outlives the wait for it
+			$this->deadLocksStay = true;
+			$this->lockedFiles = ['/second-page-2.jpg'];
+			$key = $noted ? 'onedrive_import_cut_file' : 'onedrive_import_downloading';
+			$this->configStore[$key] = (string)json_encode(['since' => time() - 3600 - 900 - 10] + json_decode($this->configStore[$key], true));
+		} else {
+			// cancelled; the dead lock expires and the server rescans the cut file before the clean-up run gets to it
+			$this->lockedFiles = [];
+			$this->etags['/second-page-2.jpg'] = 'etag-rescanned';
+			$this->sizes['/second-page-2.jpg'] = 100;
+		}
+		$this->service->importOnedriveJob('user1');
+		$this->assertArrayNotHasKey('onedrive_import_downloading', $this->configStore, 'the clean-up settled it');
+		$this->assertArrayNotHasKey('onedrive_import_cut_file', $this->configStore);
+		$this->configStore['onedrive_output_dir'] = $folder;
+		$notified = null;
+		$this->captureNotification($notified);
+
+		$this->service->startImportOnedrive('user1');
+		$this->runTheImportJob();
+
+		$this->assertSame([], $this->deletedFiles, 'the changed file is left as it is');
+		$this->assertSame($failed, $notified['nbFailed'], json_encode($notified));
+		$this->assertSame(3, $notified['nbImported'] + $notified['nbSkipped'] + $notified['nbFailed'], 'the three files of the drive, once each');
+		$this->assertArrayNotHasKey('onedrive_import_left_file', $this->configStore);
+	}
+
+	public function testAChangedCutFileOfAStartThatDiesAfterItsSettleIsCountedByTheNextStart(): void {
+		$this->statefulDriveWithTwoRootPages(200);
+		$this->configStore['importing_onedrive'] = '1';
+		$this->killTheBatchWhileDownloading('second-page-2.jpg');
+		$this->runTheImportJob(1);
+		$this->killTheBatchWhileDownloading(null);
+		// cancelled, the server rescans the cut file, the user starts again at once: Start dies right after its settle
+		$this->configStore['importing_onedrive'] = '0';
+		$this->etags['/second-page-2.jpg'] = 'etag-rescanned';
+		$this->sizes['/second-page-2.jpg'] = 100;
+		$this->beforeConfigSet = static function (string $key, string $value): void {
+			if ($key === 'onedrive_import_running' && $value === '0') {
+				throw new KilledBatch();
+			}
+		};
+		$died = false;
+		try {
+			$this->service->startImportOnedrive('user1');
+		} catch (KilledBatch) {
+			$died = true;
+		}
+		$this->assertTrue($died);
+		$this->beforeConfigSet = null;
+		$this->assertNotSame('1', $this->configStore['importing_onedrive']);
+		$notified = null;
+		$this->captureNotification($notified);
+
+		// once the claim of the dead Start expired
+		$this->service->startImportOnedrive('user1');
+		$this->runTheImportJob();
+
+		$this->assertSame(['nbImported' => 1, 'nbFailed' => 1, 'nbSkipped' => 1], array_intersect_key($notified, ['nbImported' => 0, 'nbFailed' => 0, 'nbSkipped' => 0]));
+	}
+
 	public function testACutFileIsJudgedByTheFolderTheImportWroteItIn(): void {
 		$this->statefulDriveWithTwoRootPages(200);
 		$this->configStore['importing_onedrive'] = '1';
@@ -2894,8 +2980,9 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 		$this->jobList->expects($this->never())->method('add');
 		$started = microtime(true);
 
-		$this->assertSame(['error' => 'The previous import is still stopping, try again in a few minutes'], $this->service->startImportOnedrive('user1'));
+		$this->assertSame(['error' => 'The previous import is still stopping, try again later'], $this->service->startImportOnedrive('user1'));
 		$this->assertSame(10, $this->claimTries, 'Start tries for about a second, then answers');
+		$this->assertGreaterThanOrEqual(0.85, microtime(true) - $started);
 		$this->assertLessThan(2.0, microtime(true) - $started);
 
 		$this->assertArrayNotHasKey('importing_onedrive', $this->configStore);
