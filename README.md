@@ -30,7 +30,7 @@ A killed import batch is taken over where it stopped. The queued next run looks 
 occ config:app:set integration_onedrive import_job_timeout --value 1800 --lazy
 ```
 
-Keep it well above the 30 second HTTP timeout, or a batch that is still working counts as dead and a second one starts next to it.
+Keep it well above the 30 second HTTP timeout, or a batch that is still working counts as dead and a second one starts next to it. A batch keeps the larger of the setting and the value it started with, so a change applies to the batches that start after it.
 
 ### Audit log
 
