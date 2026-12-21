@@ -2662,6 +2662,77 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 		$this->assertSame(['nbImported' => 1, 'nbFailed' => 1, 'nbSkipped' => 1], array_intersect_key($notified, ['nbImported' => 0, 'nbFailed' => 0, 'nbSkipped' => 0]));
 	}
 
+	public static function whatTheUserDoesAfterTheCleanUp(): array {
+		return [
+			'deletes the cut file' => ['file', ['nbImported' => 2, 'nbFailed' => 0, 'nbSkipped' => 1]],
+			'deletes the import folder' => ['folder', ['nbImported' => 3, 'nbFailed' => 0, 'nbSkipped' => 0]],
+			'puts the complete file there' => ['replace', ['nbImported' => 1, 'nbFailed' => 0, 'nbSkipped' => 2]],
+			'moves the cut file into a folder of its own' => ['move', ['nbImported' => 2, 'nbFailed' => 0, 'nbSkipped' => 1]],
+			'nothing' => ['nothing', ['nbImported' => 1, 'nbFailed' => 1, 'nbSkipped' => 1]],
+		];
+	}
+
+	#[DataProvider('whatTheUserDoesAfterTheCleanUp')]
+	public function testANoteOfALeftFileCountsOnlyWhileTheFileIsAsItWasLeft(string $action, array $counts): void {
+		$this->statefulDriveWithTwoRootPages(200);
+		$this->configStore['importing_onedrive'] = '1';
+		$this->killTheBatchWhileDownloading('second-page-2.jpg');
+		$this->runTheImportJob(1);
+		$this->killTheBatchWhileDownloading(null);
+		// cancelled, rescanned once the dead lock expired, settled and noted by the clean-up run
+		$this->configStore['importing_onedrive'] = '0';
+		$this->etags['/second-page-2.jpg'] = 'etag-rescanned';
+		$this->sizes['/second-page-2.jpg'] = 100;
+		$this->service->importOnedriveJob('user1');
+		$this->assertArrayHasKey('onedrive_import_left_file', $this->configStore);
+		if ($action === 'file') {
+			$this->existingFiles = array_values(array_diff($this->existingFiles, ['/second-page-2.jpg']));
+		} elseif ($action === 'folder') {
+			$this->existingFiles = [];
+		} elseif ($action === 'replace') {
+			$this->etags['/second-page-2.jpg'] = 'etag-of-the-users-copy';
+			$this->sizes['/second-page-2.jpg'] = 200;
+		} elseif ($action === 'move') {
+			$id = (int)array_search('/second-page-2.jpg', $this->fileIds, true);
+			$this->fileIds[$id] = '/kept/second-page-2.jpg';
+			$this->etags['/kept/second-page-2.jpg'] = $this->etags['/second-page-2.jpg'];
+			$this->existingFiles = array_values(array_diff($this->existingFiles, ['/second-page-2.jpg']));
+			$this->existingFiles[] = '/kept/second-page-2.jpg';
+		}
+		$notified = null;
+		$this->captureNotification($notified);
+
+		$this->service->startImportOnedrive('user1');
+		$this->runTheImportJob();
+
+		$this->assertSame($counts, array_intersect_key($notified, $counts), json_encode($notified));
+		$this->assertContains('/second-page-2.jpg', $this->existingFiles, 'the file of the drive is there');
+	}
+
+	public function testAnImportThatEndsOnAnErrorNotesAChangedFileItWasWriting(): void {
+		$this->statefulDriveWithTwoRootPages(200);
+		$this->configStore['importing_onedrive'] = '1';
+		// the database fails while the batch counts the file it wrote, which the server sees only half written
+		$this->beforeConfigSet = function (string $key): void {
+			if ($key === 'nb_imported_files' && in_array('second-page-2.jpg', $this->downloadedFiles, true)) {
+				$this->beforeConfigSet = null;
+				$this->etags['/second-page-2.jpg'] = 'etag-half-written';
+				$this->sizes['/second-page-2.jpg'] = 100;
+				throw new \RuntimeException('the database went away');
+			}
+		};
+
+		$this->runTheImportJob(1);
+
+		$this->assertSame('0', $this->configStore['importing_onedrive'], 'the import stopped');
+		$this->assertSame([], $this->deletedFiles, 'the changed file is left as it is');
+		$this->assertSame('/user1/files/OneDrive import/second-page-2.jpg', json_decode($this->configStore['onedrive_import_left_file'] ?? '{}', true)['path'] ?? null);
+
+		$this->service->startImportOnedrive('user1');
+
+		$this->assertSame('1', $this->configStore['nb_failed_files'], 'the next import into the folder counts it');
+	}
+
 	public function testACutFileIsJudgedByTheFolderTheImportWroteItIn(): void {
 		$this->statefulDriveWithTwoRootPages(200);
 		$this->configStore['importing_onedrive'] = '1';

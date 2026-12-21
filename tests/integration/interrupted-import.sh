@@ -717,6 +717,45 @@ scenario_cancel_during_lock_wait() {
 	end
 }
 
+# cancelled after a kill; once the dead lock expired the server rescans the cut file, as filesystem_check_changes or
+# external storage do on a lookup, before the run that cleans up settles it: the clean-up leaves the changed file as
+# it is and notes it, and the next import into the folder counts it as one it could not download
+scenario_cancel_scan_start() {
+	begin cancel-scan-start "download:/big.bin=8"
+	if kill_cron_when KILL 120 downloading_at_least big.bin 600000 1; then
+		cancel
+		sleep $((LOCK_TTL + 1))
+		expire_dead_locks
+		occ files:scan --path="$USER_ID/files/OneDrive import" >/dev/null
+		jobs_due_now
+		local i
+		for i in $(seq 1 20); do
+			php -f cron.php >/dev/null 2>&1
+			[ "$(setting "$USER_ID" onedrive_import_running)" = "0" ] && [ -n "$(setting "$USER_ID" onedrive_import_left_file)" ] && break
+			sleep 1
+		done
+		[ -n "$(setting "$USER_ID" onedrive_import_left_file)" ] || problem "the clean-up run noted no file it left"
+		curl -fs -G "$STUB/control/slow" --data-urlencode "what=download:/big.bin" --data-urlencode "seconds=0" >/dev/null
+		occ "$APP:start-import" "$USER_ID"
+		cron_until_done "$RECOVERY_DEADLINE"
+	else
+		problem "big.bin was never caught being downloaded"
+	fi
+	check_over
+	# the cut file, left as it is, checked below
+	KEPT_FILES=(big.bin)
+	check_folder big.bin
+	KEPT_FILES=()
+	local size
+	size=$(stat -c%s "$(target)/big.bin" 2>/dev/null || echo 0)
+	if [ "$size" -lt 600000 ] || [ "$size" -ge "$(size_on_drive big.bin)" ]; then
+		problem "big.bin is not the cut file left as it is ($size bytes)"
+	fi
+	check_downloads big.bin=1
+	check_notification "8 files were imported from OneDrive storage. 2 files were already there. 1 file could not be downloaded, check the server logs for details. | Could not download: big.bin"
+	end
+}
+
 # --- main ---------------------------------------------------------------------------------
 
 occ config:app:set "$APP" import_batch_size --value "$BATCH_SIZE" --lazy >/dev/null
@@ -730,7 +769,7 @@ log "first cron run done in $(($(date +%s) - started)) seconds"
 # the queued next batch must carry each case on its own, the watchdog runs only where it is the subject
 watchdog_off
 
-ALL=(download_kill download_term listing_kill end_kill poison_file two_poison no_progress cancel_only cancel_restart cancel_restart_default cancel_during_lock_wait check_changes_lock_wait user_file_after_kill download_kill_default stuck_before_update lost_job concurrent_cron)
+ALL=(download_kill download_term listing_kill end_kill poison_file two_poison no_progress cancel_only cancel_restart cancel_restart_default cancel_during_lock_wait check_changes_lock_wait cancel_scan_start user_file_after_kill download_kill_default stuck_before_update lost_job concurrent_cron)
 if [ $# -gt 0 ]; then
 	ALL=("$@")
 fi
