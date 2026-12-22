@@ -24,7 +24,7 @@ A single run of the file import job downloads 500 MB before it lets the next run
 occ config:app:set integration_onedrive import_batch_size --value 100000000 --lazy
 ```
 
-A killed import batch is taken over where it stopped. The queued next run looks again at the cron run about five minutes after the batch started, and takes over once the batch's process is gone, or once the batch showed no sign of life for an hour. The hour decides where the process cannot be told gone: cron on another machine or in another container, PHP's `open_basedir` keeping `/proc` out of reach, and AJAX or webcron, where the web server's worker outlives the batch. To change the hour, in seconds:
+A killed import batch is taken over where it stopped. The queued next run looks again at the cron run about five minutes after the batch started, and takes over once the batch's process is gone, or once the batch showed no sign of life for an hour. The hour decides where the process cannot be told gone: a server restarted since, cron on another machine or in another container, PHP's `open_basedir` keeping `/proc` out of reach, and AJAX or webcron, where the web server's worker outlives the batch. A batch killed during a download leaves its lock on the file it was writing, and the import then goes on once that lock is gone: it expires after `filelocking.ttl` seconds, an hour by default. To change the hour without a sign of life, in seconds:
 
 ```
 occ config:app:set integration_onedrive import_job_timeout --value 1800 --lazy
