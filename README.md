@@ -26,12 +26,12 @@ occ config:app:set integration_onedrive import_batch_size --value 100000000 --la
 
 When the process of an import batch is killed, the next batch goes on where it stopped. About five minutes after a batch started, the next cron run checks whether it is still alive. It takes over when the process of the batch is gone, or when the batch showed no sign of life for an hour.
 
-In some setups the app cannot see that the process is gone, and it always waits for that hour:
+In some cases the app cannot see that the batch is over, and waits for that hour:
 
-- the server was restarted since
-- cron runs on another machine or in another container
-- PHP's `open_basedir` does not allow to read `/proc`
-- the background jobs run with AJAX or webcron, where the process of the web server lives on
+- the server was restarted since the batch started
+- the next cron run is on another machine or in another container than the batch was
+- PHP is not allowed to read `/proc` because of its `open_basedir` setting
+- with AJAX or webcron, the batch ended, for example on a fatal error, but its web server process still runs
 
 A batch that was killed during a download also leaves a lock on the file it was writing. The import then waits until that lock expires, after `filelocking.ttl` seconds, an hour by default.
 
