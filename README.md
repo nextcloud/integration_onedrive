@@ -24,13 +24,29 @@ A single run of the file import job downloads 500 MB before it lets the next run
 occ config:app:set integration_onedrive import_batch_size --value 100000000 --lazy
 ```
 
-A killed import batch is taken over where it stopped. The queued next run looks again at the cron run about five minutes after the batch started, and takes over once the batch's process is gone, or once the batch showed no sign of life for an hour. The hour decides where the process cannot be told gone: a server restarted since, cron on another machine or in another container, PHP's `open_basedir` keeping `/proc` out of reach, and AJAX or webcron, where the web server's worker outlives the batch. A batch killed during a download leaves its lock on the file it was writing, and the import then goes on once that lock is gone: it expires after `filelocking.ttl` seconds, an hour by default. To change the hour without a sign of life, in seconds:
+When the process of an import batch is killed, the next batch goes on where it stopped. About five minutes after a batch started, the next cron run checks whether it is still alive. It takes over when the process of the batch is gone, or when the batch showed no sign of life for an hour.
+
+In some setups the app cannot see that the process is gone, and it always waits for that hour:
+
+- the server was restarted since
+- cron runs on another machine or in another container
+- PHP's `open_basedir` does not allow to read `/proc`
+- the background jobs run with AJAX or webcron, where the process of the web server lives on
+
+A batch that was killed during a download also leaves a lock on the file it was writing. The import then waits until that lock expires, after `filelocking.ttl` seconds, an hour by default.
+
+To change the hour without a sign of life, in seconds:
 
 ```
 occ config:app:set integration_onedrive import_job_timeout --value 1800 --lazy
 ```
 
-Keep it well above how long a single request to OneDrive can go unanswered: 30 seconds for each attempt, and when OneDrive answers that it throttles the import or is unavailable, up to three more attempts, each after the wait it asks for. That can add minutes. A batch that is still working but shows no sign of life for longer counts as dead, and a second one starts next to it. A running batch is judged by the larger of the setting and the value it started with: a lower value applies to the batches that start after the change, a higher one at once.
+Keep it well above the longest single step of a batch. A batch that works on one step for longer counts as dead, and a second one starts next to it. Two steps can take long:
+
+- A request to OneDrive: 30 seconds for each attempt. When OneDrive throttles the import or is unavailable, up to three more attempts follow, each after the wait OneDrive asks for. That can add minutes.
+- Writing a large file to an external or object storage, which can happen in one go after the download.
+
+A higher value applies at once. A lower one applies to the batches that start after the change.
 
 ### Audit log
 
