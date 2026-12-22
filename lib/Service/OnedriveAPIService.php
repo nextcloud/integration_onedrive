@@ -13,6 +13,8 @@ use GuzzleHttp\Exception\ClientException;
 use GuzzleHttp\Exception\ConnectException;
 use GuzzleHttp\Exception\ServerException;
 use GuzzleHttp\HandlerStack;
+use GuzzleHttp\Psr7\NoSeekStream;
+use GuzzleHttp\Psr7\Utils;
 use Microsoft\Kiota\Http\Middleware\KiotaMiddleware;
 use Microsoft\Kiota\Http\Middleware\RetryHandler;
 use OCA\Onedrive\AppInfo\Application;
@@ -93,7 +95,9 @@ class OnedriveAPIService {
 	public function fileRequest(string $url, $resource, ?callable $onProgress = null): array {
 		try {
 			$options = [
-				'sink' => $resource,
+				// Guzzle rewinds a seekable sink after the download. That breaks streams that
+				// must only be written forward, such as encrypted files or SFTP storage.
+				'sink' => new NoSeekStream(Utils::streamFor($resource)),
 				// No total transfer timeout, a big file may legitimately take a long time.
 				'timeout' => 0,
 				// A download URL that expired while the import was running can be accepted
