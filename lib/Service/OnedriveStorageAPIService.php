@@ -1153,9 +1153,10 @@ class OnedriveStorageAPIService {
 					$importTree[$subPath] = self::DIR_NOT_STARTED;
 				}
 			}
+			// also for a page without a file to download: a batch killed after it does not start before it again
+			$this->saveProgress($userId, $importTree);
 			if ($pageSkipped > 0 && !$walkingThePageAgain) {
 				// one write per listing page, skipped files are frequent on re-imports
-				$this->saveProgress($userId, $importTree);
 				$nbSkipped = (int)$this->config->getUserValue($userId, Application::APP_ID, 'nb_skipped_files', '0');
 				$this->config->setUserValue($userId, Application::APP_ID, 'nb_skipped_files', (string)($nbSkipped + $pageSkipped));
 			}

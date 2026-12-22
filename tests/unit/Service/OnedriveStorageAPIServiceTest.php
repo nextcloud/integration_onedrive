@@ -118,6 +118,9 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 	/** Whether the user created a second import folder, /Elsewhere; its files are listed above as '/Elsewhere/...'. */
 	private bool $elsewhereExists = false;
 
+	/** How many folders without a file are nested in the folder of the first page, one in the other: d1, d2, ... */
+	private int $emptyFolders = 0;
+
 	/** Whether the drive answers an error, which stops the import. */
 	private bool $driveAnswersError = false;
 
@@ -590,8 +593,12 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 						'@odata.nextLink' => 'https://graph.example.org/me/drive/root/children?$skiptoken=page2',
 					];
 				}
-				if ($endPoint === 'me/drive/root:%2Fsub:/children') {
-					return ['value' => [$file('nested.jpg')]];
+				if (preg_match('#^me/drive/root:%2Fsub((?:%2Fd\d+)*):/children$#', $endPoint, $matches) === 1) {
+					$depth = substr_count($matches[1], '%2F');
+					return ['value' => array_merge(
+						$depth === 0 ? [$file('nested.jpg')] : [],
+						$depth < $this->emptyFolders ? [['name' => 'd' . ($depth + 1), 'id' => 'id-d' . ($depth + 1), 'folder' => []]] : [],
+					)];
 				}
 				// the folder itself, asked for to copy its modification time
 				return ['lastModifiedDateTime' => '2026-09-01T10:00:00Z'];
@@ -1524,6 +1531,76 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 		$this->assertSame([], $this->deletedFiles);
 		$this->assertSame('0', $this->configStore['importing_onedrive']);
 	}
+
+	public function testABatchKilledInFoldersWithoutFilesGoesOnFromTheLastOne(): void {
+		$this->emptyFolders = 5;
+		$this->statefulDriveWithTwoRootPages(200);
+		$this->configStore['importing_onedrive'] = '1';
+		$notified = null;
+		$this->captureNotification($notified);
+		// each batch gets one folder further than the one before
+		$folder = '%2Fsub';
+		for ($i = 1; $i <= 4; $i++) {
+			$folder .= '%2Fd' . $i;
+			$this->killTheBatchWhileListing('me/drive/root:' . $folder . ':/children');
+			$this->assertSame(1, $this->runTheImportJob(1));
+		}
+		$this->killTheBatchWhileListing(null);
+
+		$this->runTheImportJob();
+
+		$this->assertSame('import_onedrive_finished', $notified['subject'], json_encode($notified));
+		$this->assertSame([3, 0, 0], [$notified['nbImported'], $notified['nbFailed'], $notified['nbSkipped']]);
+	}
+
+	public function testFilesOfAFinishedPageAreNotCountedAgainAfterAKill(): void {
+		$this->statefulDriveWithTwoRootPages(200, ['/second-page-1.jpg', '/second-page-2.jpg']);
+		$this->configStore['importing_onedrive'] = '1';
+		$notified = null;
+		$this->captureNotification($notified);
+		$this->killTheBatchWhileListing('me/drive/root:%2Fsub:/children');
+		$this->assertSame(1, $this->runTheImportJob(1));
+		$this->killTheBatchWhileListing(null);
+
+		$this->runTheImportJob();
+
+		$this->assertSame([1, 0, 2], [$notified['nbImported'], $notified['nbFailed'], $notified['nbSkipped']], json_encode($notified));
+	}
+
+	/**
+	 * A batch killed right after it counted what it did comes back to a position saved before, and counts nothing again.
+	 */
+	#[DataProvider('counters')]
+	public function testThePositionIsSavedBeforeTheCounter(string $counter, array $alreadyThere, array $expected): void {
+		$this->listedSizes = ['second-page-1.jpg' => 200];
+		$this->statefulDriveWithTwoRootPages(200, $alreadyThere);
+		$this->configStore['importing_onedrive'] = '1';
+		$this->logKilledBatches();
+		$notified = null;
+		$this->captureNotification($notified);
+		// killed at the write that follows the first count
+		$counted = false;
+		$this->beforeConfigSet = function (string $key, string $value) use (&$counted, $counter): void {
+			if ($counted) {
+				$this->beforeConfigSet = null;
+				throw new KilledBatch();
+			}
+			$counted = $key === $counter && $value !== '0';
+		};
+		$this->assertSame(1, $this->runTheImportJob(1));
+
+		$this->runTheImportJob();
+
+		$this->assertSame($expected, [$notified['nbImported'], $notified['nbFailed'], $notified['nbSkipped']], json_encode($notified));
+	}
+
+	public static function counters(): array {
+		return [
+			'a downloaded file' => ['nb_imported_files', [], [3, 0, 0]],
+			'the files of a page that were already there' => ['nb_skipped_files', ['/second-page-1.jpg', '/second-page-2.jpg'], [1, 0, 2]],
+		];
+	}
+
 
 	public static function cutFilesTheWalkLeavesLocked(): array {
 		return [
