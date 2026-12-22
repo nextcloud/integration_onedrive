@@ -23,8 +23,10 @@ use OCP\Files\Folder;
 use OCP\Files\ForbiddenException;
 use OCP\Files\InvalidPathException;
 use OCP\Files\IRootFolder;
+use OCP\Files\Mount\IMountManager;
 use OCP\Files\NotFoundException;
 use OCP\Files\NotPermittedException;
+use OCP\Files\StorageNotAvailableException;
 use OCP\IConfig;
 use OCP\Lock\ILockingProvider;
 use OCP\Lock\LockedException;
@@ -55,7 +57,7 @@ class OnedriveStorageAPIService {
 	private const FILE_DOWNLOADED = 'downloaded';
 	private const FILE_ALREADY_THERE = 'already there';
 	private const FILE_FAILED = 'failed';
-	/** A file counted once already: given up, left as it is because it changed or stayed locked, or found complete. */
+	/** A file counted once already: given up, left as it is because it changed, stayed locked or was not deleted, or found complete. */
 	private const FILE_COUNTED = 'counted';
 
 	/** What became of the file a dead batch was writing. */
@@ -162,6 +164,7 @@ class OnedriveStorageAPIService {
 		private IUserConfig $userConfig,
 		private ILockingProvider $lockingProvider,
 		private BatchProcessService $batchProcess,
+		private IMountManager $mountManager,
 	) {
 		$this->appName = $appName;
 		$this->logger = $logger;
@@ -822,6 +825,7 @@ class OnedriveStorageAPIService {
 				// of the import folder, a group folder): the import's is the one at the noted path.
 				$nodes = $this->root->getByIdInPath((int)$unfinished['id'], '/' . $userId . '/files');
 				if ($nodes === []) {
+					$this->checkStorageOf($path);
 					return self::UNFINISHED_GONE;
 				}
 				$node = null;
@@ -876,9 +880,20 @@ class OnedriveStorageAPIService {
 		} catch (LockedException) {
 			return self::UNFINISHED_LOCKED;
 		} catch (Exception $e) {
-			$this->logger->warning('OneDrive could not delete ' . $path . ', which it cut: ' . $e->getMessage(), ['app' => Application::APP_ID]);
+			$this->logger->warning('OneDrive could not delete ' . $path . ', which it cut: ' . ($e->getMessage() ?: $e::class), ['app' => Application::APP_ID]);
 			return self::UNFINISHED_KEPT;
 		}
+	}
+
+	/**
+	 * Throw when the storage of a path is not available. For ten minutes after a storage failed, the server mounts it
+	 * without its files: a file on it is not found then, but not gone.
+	 *
+	 * @throws StorageNotAvailableException
+	 */
+	private function checkStorageOf(string $path): void {
+		$mount = $this->mountManager->find($path);
+		$mount?->getStorage()?->file_exists($mount->getInternalPath($path));
 	}
 
 	/**
@@ -920,6 +935,9 @@ class OnedriveStorageAPIService {
 			return $this->root->getUserFolder($userId)->get($this->getTargetPath($userId))->getPath() === $target;
 		} catch (NotFoundException) {
 			return false;
+		} catch (StorageNotAvailableException) {
+			// not looked up, compared as it is set
+			return $this->normalizeUnicode($this->root->getUserFolder($userId)->getPath() . $this->getTargetPath($userId)) === $target;
 		}
 	}
 
@@ -979,8 +997,8 @@ class OnedriveStorageAPIService {
 				$this->logger->error('Target path ' . $targetPath . 'is shared, resorting to user root folder');
 				return '/';
 			}
-		} catch (NotFoundException) {
-			// noop, folder doesn't exist
+		} catch (NotFoundException|StorageNotAvailableException) {
+			// noop, folder doesn't exist, or the import ends on the error when it writes into it
 		} catch (NotPermittedException) {
 			$this->logger->error('Cannot determine if target path ' . $targetPath . 'is shared, resorting to root folder');
 			return '/';
@@ -1251,7 +1269,7 @@ class OnedriveStorageAPIService {
 		$left = json_decode($this->config->getUserValue($userId, Application::APP_ID, 'onedrive_import_left_file'), true);
 		if (is_array($left) && dirname((string)($left['path'] ?? '')) === $this->normalizeUnicode($folder->getPath())) {
 			// The server rescans the files of a folder it touches, after which the cut file left in this one looks
-			// changed, and the next Start would not delete it. The next import sets the date.
+			// changed, and the next Start would not delete it. An import into this folder sets the date once the file is gone.
 			return;
 		}
 		$encPath = rawurlencode($onedrivePath);

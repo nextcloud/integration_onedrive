@@ -24,8 +24,12 @@ use OCP\Files\ForbiddenException;
 use OCP\Files\IRootFolder;
 use OCP\Files\InvalidPathException;
 use OCP\Files\IUserFolder;
+use OCP\Files\Mount\IMountManager;
+use OCP\Files\Mount\IMountPoint;
 use OCP\Files\NotFoundException;
 use OCP\Files\NotPermittedException;
+use OCP\Files\Storage\IStorage;
+use OCP\Files\StorageNotAvailableException;
 use OCP\IConfig;
 use OCP\Lock\ILockingProvider;
 use OCP\Lock\LockedException;
@@ -122,7 +126,10 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 	/** @var string[] the folders the import set the date of, by their path in the target folder */
 	private array $touchedFolders = [];
 
-	/** How the storage refuses to delete a file: 'exception', or 'silent', without one. */
+	/**
+	 * How the storage refuses to delete a file: 'exception', or 'silent', without one. Or 'away': the storage of the
+	 * import folder failed, and the server mounts it without its files.
+	 */
 	private ?string $deleteRefused = null;
 
 	/** How many folders without a file are nested in the folder of the first page, one in the other: d1, d2, ... */
@@ -187,6 +194,22 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 		$userConfig->method('clearCache')->willReturnCallback(function (): void {
 			$this->configCache = null;
 		});
+		$storage = $this->createMock(IStorage::class);
+		$storage->method('file_exists')->willReturnCallback(function (string $path): bool {
+			if ($path === '') {
+				// the root of a storage is there for the server, available or not
+				return true;
+			}
+			$this->throwWhenAway('/' . $path);
+			return in_array('/' . $path, $this->existingFiles, true);
+		});
+		$mount = $this->createMock(IMountPoint::class);
+		$mount->method('getStorage')->willReturn($storage);
+		$mount->method('getInternalPath')->willReturnCallback(
+			static fn (string $path): string => (string)preg_replace('#^/user1/files/(OneDrive import/)?#', '', $path)
+		);
+		$mountManager = $this->createMock(IMountManager::class);
+		$mountManager->method('find')->willReturn($mount);
 		$this->service = new OnedriveStorageAPIService(
 			'integration_onedrive',
 			$this->logger,
@@ -200,6 +223,7 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 			$userConfig,
 			$lockingProvider,
 			$this->batchProcess,
+			$mountManager,
 		);
 
 		$this->file = $this->createMock(File::class);
@@ -701,6 +725,7 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 			if (str_starts_with($path, '/Elsewhere')) {
 				return $path === '/Elsewhere' ? $this->elsewhereExists : in_array($path, $this->existingFiles, true);
 			}
+			$this->throwWhenAway($path);
 			if ($this->lookupsRescan && preg_replace('#^/(OneDrive import|Import)#', '', $path) === '') {
 				$this->rescanTheImportFolder();
 			}
@@ -722,6 +747,7 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 			if ($path === '/') {
 				return $userFolder;
 			}
+			$this->throwWhenAway($path);
 			$inTarget = str_starts_with($path, '/Elsewhere') ? $path : preg_replace('#^/(OneDrive import|Import)#', '', $path);
 			if ($inTarget === '') {
 				if ($this->lookupsRescan) {
@@ -765,7 +791,7 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 		});
 		$this->rootFolder->method('getByIdInPath')->willReturnCallback(function (int $id) {
 			$inTarget = $this->fileIds[$id] ?? null;
-			if ($inTarget === null || !in_array($inTarget, $this->existingFiles, true)) {
+			if ($this->deleteRefused === 'away' || $inTarget === null || !in_array($inTarget, $this->existingFiles, true)) {
 				return [];
 			}
 			$nodes = [$this->fileNode($inTarget, $id)];
@@ -777,6 +803,12 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 	}
 
 	/** What a lookup of the import folder does on external storage: the server rescans the unlocked files in it. */
+	private function throwWhenAway(string $path): void {
+		if ($this->deleteRefused === 'away' && !str_starts_with($path, '/Elsewhere')) {
+			throw new StorageNotAvailableException('the storage is not available');
+		}
+	}
+
 	private function rescanTheImportFolder(): void {
 		foreach ($this->existingFiles as $file) {
 			if (substr_count($file, '/') === 1 && !in_array($file, $this->lockedFiles, true)) {
@@ -1558,8 +1590,9 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 	public static function cutFilesThatAreNotDeleted(): array {
 		$rows = [];
 		foreach (['the next batch', 'a batch that waited for its lock', 'the clean-up of a cancelled import', 'Start', 'an import that ends on an error'] as $by) {
-			foreach (['exception', 'silent'] as $how) {
-				foreach (['/OneDrive import', '/Elsewhere'] as $folder) {
+			foreach (['exception', 'silent', 'away'] as $how) {
+				// no import can start into a folder whose storage is away
+				foreach ($how === 'away' ? ['/Elsewhere'] : ['/OneDrive import', '/Elsewhere'] as $folder) {
 					$rows[$by . ', ' . $how . ', next import into ' . $folder] = [$by, $how, $folder];
 				}
 			}
@@ -1579,18 +1612,24 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 		$this->logger->method('warning')->willReturnCallback(static function (string $message) use (&$warnings): void {
 			$warnings[] = $message;
 		});
+		$deletions = [];
+		$this->logger->method('info')->willReturnCallback(static function (string $message) use (&$deletions): void {
+			if (str_contains($message, ' deleted ')) {
+				$deletions[] = $message;
+			}
+		});
 		$first = null;
 		$this->captureNotification($first);
 		if ($by === 'an import that ends on an error') {
-			$this->beforeConfigSet = function (string $key): void {
+			$this->beforeConfigSet = function (string $key) use ($how): void {
 				if ($key === 'nb_imported_files' && in_array('second-page-2.jpg', $this->downloadedFiles, true)) {
 					$this->beforeConfigSet = null;
 					$this->etags['/second-page-2.jpg'] = json_decode($this->configStore['onedrive_import_downloading'], true)['etag'];
 					$this->sizes['/second-page-2.jpg'] = 0;
+					$this->deleteRefused = $how;
 					throw new \RuntimeException('the database went away');
 				}
 			};
-			$this->deleteRefused = $how;
 			$this->runTheImportJob(1);
 		} else {
 			$this->killTheBatchWhileDownloading('second-page-2.jpg');
@@ -1605,7 +1644,8 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 			$this->deleteRefused = $how;
 			if ($by === 'the next batch' || $by === 'a batch that waited for its lock') {
 				$this->runTheImportJob();
-				$this->assertSame(['second-page-2.jpg'], $first['failedFiles'], json_encode($first));
+				$this->assertSame($how === 'away' ? 'import_onedrive_stopped' : 'import_onedrive_finished', $first['subject']);
+				$this->assertSame(1, $first['nbFailed'], json_encode($first));
 			} else {
 				$this->configStore['importing_onedrive'] = '0';
 				if ($by === 'the clean-up of a cancelled import') {
@@ -1627,6 +1667,7 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 		$this->assertSame($own ? '1' : '0', $this->configStore['nb_failed_files']);
 		$this->runTheImportJob();
 		$this->assertSame([], $this->deletedFiles);
+		$this->assertSame([], $deletions, 'logged once it is gone, and only then');
 		$this->assertArrayHasKey('onedrive_import_left_file', $this->configStore, 'noted as long as it is there');
 		$this->assertSame(!$own, in_array('/Elsewhere', $this->touchedFolders, true));
 		$this->assertNotContains('', $this->touchedFolders, 'the folder of the cut file gets no date while that is there');
@@ -1642,6 +1683,34 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 		$this->assertContains('second-page-2.jpg', $this->downloadedFiles);
 		$this->assertArrayNotHasKey('onedrive_import_left_file', $this->configStore);
 		$this->assertContains('', $this->touchedFolders, 'the next import sets the date');
+		$this->assertCount(1, $deletions);
+	}
+
+	public function testTheImportFolderIsComparedByItsPathWhileItsStorageIsAway(): void {
+		$this->statefulDriveWithTwoRootPages(200);
+		$this->deleteRefused = 'away';
+		$method = new ReflectionMethod(OnedriveStorageAPIService::class, 'writesIntoFolderOf');
+
+		$this->assertTrue($method->invoke($this->service, 'user1', ['target' => '/user1/files/OneDrive import']));
+		$this->assertFalse($method->invoke($this->service, 'user1', ['target' => '/user1/files/Another import']));
+	}
+
+	public function testOnlyTheFolderOfACutFileThatIsStillThereGetsNoDate(): void {
+		$this->statefulDriveWithTwoRootPages(200);
+		$this->configStore['importing_onedrive'] = '1';
+		$this->killTheBatchWhileDownloading('nested.jpg');
+		$this->runTheImportJob(1);
+		$this->killTheBatchWhileDownloading(null);
+		$this->deleteRefused = 'exception';
+
+		$this->runTheImportJob();
+
+		$this->assertSame([''], $this->touchedFolders);
+		$this->deleteRefused = null;
+		$this->service->startImportOnedrive('user1');
+		$this->runTheImportJob();
+		$this->assertSame(['/sub/nested.jpg'], $this->deletedFiles);
+		$this->assertSame(['', '/sub', ''], $this->touchedFolders);
 	}
 
 	public function testABatchKilledInFoldersWithoutFilesGoesOnFromTheLastOne(): void {
@@ -2043,6 +2112,7 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 		$this->assertSame('0', $this->configStore['importing_onedrive']);
 		$this->assertSame([], $this->deletedFiles, 'a file that changed after the import created it is never deleted');
 		$this->assertCount(1, array_keys($this->downloadedFiles, 'second-page-2.jpg'), 'nor written over');
+		$this->assertArrayNotHasKey('onedrive_import_left_file', $this->configStore, 'counted once, not again by the next import');
 	}
 
 	public function testACutFileFoundLockedThatChangesLaterIsReportedAsFailed(): void {
@@ -3340,18 +3410,23 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 
 	public static function filesFoundWithoutAnId(): array {
 		return [
-			'empty, as the import creates it' => [0, true],
-			'with content, someone else\'s' => [5, false],
+			'empty, as the import creates it' => [0, 'gone'],
+			'with content, someone else\'s' => [5, 'foreign'],
+			'empty, and its storage refuses to delete it' => [0, 'kept'],
 		];
 	}
 
 	#[DataProvider('filesFoundWithoutAnId')]
-	public function testAFileKilledBeforeItsIdWasNotedIsDeletedOnlyWhileEmpty(int $size, bool $deleted): void {
+	public function testAFileKilledBeforeItsIdWasNotedIsDeletedOnlyWhileEmpty(int $size, string $outcome): void {
 		$this->useStatefulConfig([]);
 		$node = $this->createMock(File::class);
 		$node->method('getId')->willReturn(100);
 		$node->method('getSize')->willReturn($size);
-		$node->expects($deleted ? $this->once() : $this->never())->method('delete');
+		$node->expects($outcome === 'foreign' ? $this->never() : $this->once())->method('delete')->willReturnCallback(static function () use ($outcome): void {
+			if ($outcome === 'kept') {
+				throw new NotPermittedException();
+			}
+		});
 		$target = $this->createMock(Folder::class);
 		$userFolder = $this->createUserFolderMock();
 		$userFolder->method('getPath')->willReturn('/user1/files');
@@ -3361,7 +3436,7 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 		$this->rootFolder->method('getByIdInPath')->willReturn([]);
 		$method = new ReflectionMethod(OnedriveStorageAPIService::class, 'settleUnfinishedFile');
 
-		$this->assertSame($deleted ? 'gone' : 'foreign', $method->invoke($this->service, 'user1', ['path' => '/user1/files/OneDrive import/a.jpg']));
+		$this->assertSame($outcome, $method->invoke($this->service, 'user1', ['path' => '/user1/files/OneDrive import/a.jpg']));
 	}
 
 	public function testStartingWhileAnotherProcessHoldsTheClaimChangesNothing(): void {
