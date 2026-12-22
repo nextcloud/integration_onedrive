@@ -755,7 +755,7 @@ class OnedriveStorageAPIService {
 			// looked up after the settle
 			$report = $report && $this->writesIntoFolderOf($userId, $cutFile);
 			if ($report && $outcome === self::UNFINISHED_COMPLETE && $this->addCountedFile($userId, $cutFile['path'])) {
-				// this import wrote it to the end
+				// complete, and not counted by any import yet
 				$this->config->setUserValue($userId, Application::APP_ID, 'imported_size', (string)((float)$this->config->getUserValue($userId, Application::APP_ID, 'imported_size', '0') + (float)($cutFile['expect'] ?? 0)));
 				$this->config->setUserValue($userId, Application::APP_ID, 'nb_imported_files', (string)((int)$this->config->getUserValue($userId, Application::APP_ID, 'nb_imported_files', '0') + 1));
 			} elseif ($report && $left) {
