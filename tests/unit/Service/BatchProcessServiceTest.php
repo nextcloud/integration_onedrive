@@ -56,7 +56,7 @@ class BatchProcessServiceTest extends TestCase {
 	}
 
 	public static function functionsAHostCanDisable(): array {
-		return [['getmypid'], ['readlink']];
+		return [['getmypid'], ['gethostname'], ['readlink']];
 	}
 
 	#[DataProvider('functionsAHostCanDisable')]
@@ -72,10 +72,10 @@ class BatchProcessServiceTest extends TestCase {
 	}
 
 	public function testAHiddenProcessIsNotGone(): void {
-		// /proc mounted with hidepid=2 shows this process as little as the first one of the system
+		// /proc mounted with hidepid: it does not show the processes of other users and of a web server
 		$this->assertSame('false', $this->runInAnotherPhp(
 			[],
-			'namespace OCA\Onedrive\Service; function file_exists(string $path): bool { return false; }'
+			'namespace OCA\Onedrive\Service; function file_exists(string $path): bool { return !preg_match("~^/proc/\d+~", $path); }'
 				. ' require $argv[1]; echo json_encode((new BatchProcessService())->isGone($argv[2]));',
 			$this->service->current(),
 		));

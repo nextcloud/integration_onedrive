@@ -18,7 +18,7 @@ class BatchProcessService {
 	 * This process as another one on the same machine can find it again, empty when the system does not tell.
 	 */
 	public function current(): string {
-		if (!function_exists('getmypid') || !function_exists('readlink')) {
+		if (!function_exists('getmypid') || !function_exists('gethostname') || !function_exists('readlink')) {
 			// disabled by some hosts
 			return '';
 		}
