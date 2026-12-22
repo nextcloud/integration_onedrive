@@ -1650,6 +1650,8 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 		$this->configStore['importing_onedrive'] = '1';
 		$notified = null;
 		$this->captureNotification($notified);
+		// as if each folder took longer than that
+		(new \ReflectionProperty(OnedriveStorageAPIService::class, 'positionInterval'))->setValue($this->service, 0);
 		// each batch gets one folder further than the one before
 		$folder = '%2Fsub';
 		for ($i = 1; $i <= 4; $i++) {
@@ -1663,6 +1665,22 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 
 		$this->assertSame('import_onedrive_finished', $notified['subject'], json_encode($notified));
 		$this->assertSame([3, 0, 0], [$notified['nbImported'], $notified['nbFailed'], $notified['nbSkipped']]);
+	}
+
+	public function testFoldersWithoutFilesDoNotSaveThePositionEachTime(): void {
+		$this->emptyFolders = 20;
+		$this->statefulDriveWithTwoRootPages(200);
+		$this->configStore['importing_onedrive'] = '1';
+		$saves = 0;
+		$this->beforeConfigSet = function (string $key) use (&$saves): void {
+			$saves += $key === 'import_tree' ? 1 : 0;
+		};
+
+		$this->runTheImportJob();
+
+		$this->assertSame('0', $this->configStore['importing_onedrive']);
+		// the first page, the pages with a file, and one more on a machine that needs seconds for this
+		$this->assertLessThanOrEqual(5, $saves);
 	}
 
 	public function testFilesOfAFinishedPageAreNotCountedAgainAfterAKill(): void {

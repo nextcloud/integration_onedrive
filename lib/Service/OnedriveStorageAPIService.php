@@ -79,6 +79,9 @@ class OnedriveStorageAPIService {
 	/** How often a running batch says that it is still alive, at most, in seconds. */
 	private const HEARTBEAT_INTERVAL = 60;
 
+	/** How often a running batch saves its position after a page without a file to count, at most, in seconds. */
+	private const POSITION_INTERVAL = 5;
+
 	/**
 	 * How often a queued job looks whether the batch before it is still alive, at most, in seconds. It is queued a tenth
 	 * of that earlier, see nextCheck(): a batch starts some seconds after the cron run, so with cron every five minutes
@@ -134,6 +137,8 @@ class OnedriveStorageAPIService {
 
 	/** The import tree as the running batch last saved it. */
 	private string $savedImportTree = '';
+	private int $positionSavedAt = 0;
+	private int $positionInterval = self::POSITION_INTERVAL;
 
 	/** @var list<string> the files counted once already, see FILE_COUNTED */
 	private array $countedFiles = [];
@@ -657,6 +662,7 @@ class OnedriveStorageAPIService {
 	 */
 	private function saveProgress(string $userId, array $importTree): void {
 		$tree = (string)json_encode($importTree);
+		$this->positionSavedAt = time();
 		if ($tree !== $this->savedImportTree) {
 			$this->config->setUserValue($userId, Application::APP_ID, 'import_tree', $tree);
 			$this->savedImportTree = $tree;
@@ -1173,12 +1179,15 @@ class OnedriveStorageAPIService {
 					$importTree[$subPath] = self::DIR_NOT_STARTED;
 				}
 			}
-			// also for a page without a file to download: a batch killed after it does not start before it again
-			$this->saveProgress($userId, $importTree);
 			if ($pageSkipped > 0 && !$walkingThePageAgain) {
 				// one write per listing page, skipped files are frequent on re-imports
+				$this->saveProgress($userId, $importTree);
 				$nbSkipped = (int)$this->config->getUserValue($userId, Application::APP_ID, 'nb_skipped_files', '0');
 				$this->config->setUserValue($userId, Application::APP_ID, 'nb_skipped_files', (string)($nbSkipped + $pageSkipped));
+			} elseif (time() - $this->positionSavedAt >= $this->positionInterval) {
+				// For a batch killed in folders without files. Not after each page: that would write the list of all
+				// folders left as often as a drive has folders.
+				$this->saveProgress($userId, $importTree);
 			}
 			// only the first page of a resumed directory is one an earlier batch had started
 			$walkingThePageAgain = false;
