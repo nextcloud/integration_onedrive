@@ -731,8 +731,7 @@ class OnedriveStorageAPIService {
 	/**
 	 * Settle the file of the cut file note, the file a batch found locked when it took over a dead one.
 	 *
-	 * A file that is left as it is gets noted for the next Start, see noteLeftFile(). Only a changed one that this import
-	 * counts does not: there is nothing left to do about it.
+	 * A file that is left as it is gets noted for the next Start, see noteLeftFile(), a changed one only without $report.
 	 *
 	 * @param bool $report whether an import is in progress that counts the file if it writes into its folder: as
 	 *                     imported when it is complete, as not downloaded when it is left as it is

@@ -1740,9 +1740,10 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 		$this->assertContains('OneDrive import of user1 stopped: ' . $reason, $this->errors);
 	}
 
-	public function testAnImportFolderTheUserMayNotReadIsReplacedWithTheRoot(): void {
+	public function testAnImportFolderWithAnInvalidPathIsReplacedWithTheRoot(): void {
 		$this->useStatefulConfig([]);
 		$userFolder = $this->createUserFolderMock();
+		// what the server throws for a path with '..'
 		$userFolder->method('get')->willThrowException(new NotPermittedException());
 		$this->rootFolder->method('getUserFolder')->willReturn($userFolder);
 
@@ -2947,6 +2948,7 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 		$this->assertArrayNotHasKey('onedrive_import_downloading', $this->configStore);
 		$this->assertSame([], $this->deletedFiles, 'the changed file is left as it is');
 		$this->assertSame('0', $this->configStore['nb_failed_files'], 'an import into the root does not meet it');
+		$this->assertArrayNotHasKey('onedrive_import_left_file', $this->configStore, 'nor does it note a changed file');
 	}
 
 	public function testStartWaitsAMomentForAClaimHeldByAnotherRequest(): void {
