@@ -403,7 +403,7 @@ class OnedriveStorageAPIService {
 			}
 			$fileWaits = $this->settleDeadBatchFile($userId, $unfinished, true) === self::UNFINISHED_WAITING;
 			// the file an earlier batch found locked and noted
-			$cutFileWaits = !$this->settleCutFileNote($userId, true, false);
+			$cutFileWaits = !$this->settleCutFileNote($userId, false);
 			if (!$fileWaits && !$cutFileWaits) {
 				$this->config->setUserValue($userId, Application::APP_ID, 'onedrive_import_running', '0');
 				// nothing is left to settle; the job stays for an import the user started meanwhile, decided under
@@ -446,7 +446,7 @@ class OnedriveStorageAPIService {
 		$cannotGoOn = $markedRunning ? $this->countInterruption($userId, $importTreeStr, $unfinished['path'] ?? '') : null;
 		// a cut file a batch found locked is settled by its id before any path is looked up: with
 		// filesystem_check_changes, or on external storage, a lookup makes the server rescan it
-		$cutFileWaits = !$this->settleCutFileNote($userId, true, true);
+		$cutFileWaits = !$this->settleCutFileNote($userId, true);
 		// what follows looks folders up, after both settles
 		if (($takenOver === self::UNFINISHED_CHANGED || $takenOver === self::UNFINISHED_KEPT)
 			&& $unfinished !== null && $this->writesIntoFolderOf($userId, $unfinished)) {
@@ -479,7 +479,7 @@ class OnedriveStorageAPIService {
 		}
 		if (isset($result['error']) || (isset($result['finished']) && $result['finished'])) {
 			// a noted cut file that stays locked keeps its note and a job, which delete it once it is unlocked
-			$cutFileWaits = !$this->settleCutFileNote($userId, true, false);
+			$cutFileWaits = !$this->settleCutFileNote($userId, false);
 			// the settings page cancels an import by clearing this while a batch runs: the
 			// user knows it is over and does not need to hear about it
 			$this->userConfig->clearCache($userId);
@@ -731,19 +731,19 @@ class OnedriveStorageAPIService {
 	/**
 	 * Settle the file of the cut file note, the file a batch found locked when it took over a dead one.
 	 *
-	 * @param bool $wait whether a locked file keeps the note until it can be settled
-	 * @param bool $report whether the import in progress counts the file, see writesIntoFolderOf(): as imported when it
-	 *                     is complete, as one it could not download when it is left as it is; without, a file left as
-	 *                     it is is noted for the next Start, see noteLeftFile(), and one that did not change is noted
-	 *                     also with it: the next Start may get to delete it, for the next import to download
-	 * @return bool false while $wait and that file is locked by someone else
+	 * A file that is left as it is gets noted for the next Start, see noteLeftFile(). Only a changed one that this import
+	 * counts does not: there is nothing left to do about it.
+	 *
+	 * @param bool $report whether an import is in progress that counts the file if it writes into its folder: as
+	 *                     imported when it is complete, as not downloaded when it is left as it is
+	 * @return bool false while the file is locked and the lock can still be the one of a dead process
 	 */
-	private function settleCutFileNote(string $userId, bool $wait, bool $report): bool {
+	private function settleCutFileNote(string $userId, bool $report): bool {
 		$cutFile = json_decode($this->config->getUserValue($userId, Application::APP_ID, 'onedrive_import_cut_file'), true);
 		if (is_array($cutFile) && is_string($cutFile['path'] ?? null)) {
 			$outcome = $this->settleUnfinishedFile($userId, $cutFile);
 			if ($outcome === self::UNFINISHED_LOCKED) {
-				if ($wait && !$this->lockWaitIsOver($cutFile)) {
+				if (!$this->lockWaitIsOver($cutFile)) {
 					$this->logger->info('OneDrive import of ' . $userId . ' waits for ' . $cutFile['path'] . ' to be unlocked', ['app' => Application::APP_ID]);
 					return false;
 				}
@@ -1008,7 +1008,8 @@ class OnedriveStorageAPIService {
 			$this->logger->error('Cannot determine if target path ' . $targetPath . 'is shared, resorting to root folder');
 			return '/';
 		} catch (Exception) {
-			// the folder does not exist, or its storage cannot be asked: an import that writes into it ends on that error
+			// A missing folder is created by the import. When its storage cannot be asked, the import ends on that error
+			// as soon as it writes there.
 		}
 		return $targetPath;
 	}
