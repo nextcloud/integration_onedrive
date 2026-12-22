@@ -30,7 +30,7 @@ In some cases the app cannot see that the batch is over, and waits for that hour
 
 - the server was restarted since the batch started
 - the next cron run is on another machine or in another container than the batch was
-- PHP is not allowed to read `/proc` because of its `open_basedir` setting
+- PHP cannot see other processes: `open_basedir` does not allow `/proc`, `/proc` is mounted with `hidepid=2`, or the function `getmypid` or `readlink` is disabled
 - with AJAX or webcron, the batch ended, for example on a fatal error, but its web server process still runs
 
 A batch that was killed during a download also leaves a lock on the file it was writing. The import then waits until that lock expires, after `filelocking.ttl` seconds, an hour by default.

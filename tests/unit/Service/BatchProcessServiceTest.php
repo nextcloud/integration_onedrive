@@ -8,6 +8,7 @@
 namespace OCA\Onedrive\Tests;
 
 use OCA\Onedrive\Service\BatchProcessService;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 class BatchProcessServiceTest extends TestCase {
@@ -52,5 +53,43 @@ class BatchProcessServiceTest extends TestCase {
 
 		$this->assertFalse($this->service->isGone((string)json_encode($process)), 'only the timeout can tell for another machine');
 		$this->assertFalse($this->service->isGone(''), 'an older version did not note its process');
+	}
+
+	public static function functionsAHostCanDisable(): array {
+		return [['getmypid'], ['readlink']];
+	}
+
+	#[DataProvider('functionsAHostCanDisable')]
+	public function testAPhpWithADisabledFunctionCannotTell(string $function): void {
+		$process = json_decode($this->service->current(), true);
+		$process['pid'] = 999999999;
+
+		$this->assertSame('["",false]', $this->runInAnotherPhp(
+			['-d', 'disable_functions=' . $function],
+			'require $argv[1]; $s = new OCA\Onedrive\Service\BatchProcessService(); echo json_encode([$s->current(), $s->isGone($argv[2])]);',
+			(string)json_encode($process),
+		));
+	}
+
+	public function testAHiddenProcessIsNotGone(): void {
+		// /proc mounted with hidepid=2 shows this process as little as the first one of the system
+		$this->assertSame('false', $this->runInAnotherPhp(
+			[],
+			'namespace OCA\Onedrive\Service; function file_exists(string $path): bool { return false; }'
+				. ' require $argv[1]; echo json_encode((new BatchProcessService())->isGone($argv[2]));',
+			$this->service->current(),
+		));
+	}
+
+	private function runInAnotherPhp(array $options, string $code, string $process): string {
+		$child = proc_open(
+			[PHP_BINARY, ...$options, '-r', $code, '--', __DIR__ . '/../../../lib/Service/BatchProcessService.php', $process],
+			[1 => ['pipe', 'w']],
+			$pipes,
+		);
+		$this->assertIsResource($child);
+		$output = (string)stream_get_contents($pipes[1]);
+		proc_close($child);
+		return $output;
 	}
 }

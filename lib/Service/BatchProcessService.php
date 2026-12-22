@@ -18,6 +18,10 @@ class BatchProcessService {
 	 * This process as another one on the same machine can find it again, empty when the system does not tell.
 	 */
 	public function current(): string {
+		if (!function_exists('getmypid') || !function_exists('readlink')) {
+			// disabled by some hosts
+			return '';
+		}
 		$start = $this->startTime('self');
 		$namespace = @readlink('/proc/self/ns/pid');
 		$bootId = @file_get_contents('/proc/sys/kernel/random/boot_id');
@@ -38,6 +42,10 @@ class BatchProcessService {
 		$then = json_decode($process, true);
 		$now = json_decode($this->current(), true);
 		if (!is_array($then) || !is_array($now) || ($then['machine'] ?? null) !== $now['machine'] || !is_int($then['pid'] ?? null)) {
+			return false;
+		}
+		if (!file_exists('/proc/1')) {
+			// mounted with hidepid: a process that is not there can be hidden, as the ones of the web server are
 			return false;
 		}
 		if (!file_exists('/proc/' . $then['pid'])) {
