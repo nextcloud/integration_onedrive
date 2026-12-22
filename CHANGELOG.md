@@ -19,6 +19,10 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 - Count the files of every folder an import batch continues
 - Continue a files import on its own after a batch was killed, and download the file it was cutting again unless it changed since, stays locked or cannot be deleted
 - Continue a files import that was stuck before the update; the file it was cutting stays cut
+- Import files that can be read when server-side encryption is enabled; on an SFTP external storage, Nextcloud 34 still cannot read its encrypted files
+- Do not leave a part of the error page of a busy OneDrive in a small file
+- Import files into SFTP external storage, and into SMB external storage without the smbclient PHP extension; SMB still needs the extension when server-side encryption is enabled
+- Files that an earlier import broke with one of these bugs stay as they are, delete them and import again
 
 ## 3.7.0 - 2026-12-09
 

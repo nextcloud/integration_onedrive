@@ -500,6 +500,10 @@ jobs:
           echo
           STUB_LOG=stub.log bash apps/${{ env.APP_NAME }}/tests/integration/interrupted-import.sh
 
+      - name: Import while the drive is busy and with encryption, the files have to be the ones of the drive
+        working-directory: server/
+        run: bash apps/${{ env.APP_NAME }}/tests/integration/file-content.sh
+
       - name: Show the logs on failure
         working-directory: server/
         if: failure()

@@ -7,8 +7,13 @@
 
 namespace OCA\Onedrive\Tests;
 
+use GuzzleHttp\Client;
 use GuzzleHttp\Exception\ConnectException;
+use GuzzleHttp\Exception\RequestException;
+use GuzzleHttp\Promise\Create;
 use GuzzleHttp\Psr7\Request;
+use GuzzleHttp\Psr7\Response;
+use GuzzleHttp\Psr7\Utils;
 use OCA\Onedrive\Service\OnedriveAPIService;
 use OCP\App\IAppManager;
 use OCP\AppFramework\Services\IAppConfig;
@@ -19,8 +24,10 @@ use OCP\IConfig;
 use OCP\IL10N;
 use OCP\Notification\IManager as INotificationManager;
 use OCP\Security\ICrypto;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
+use Psr\Http\Message\RequestInterface;
 use Psr\Log\LoggerInterface;
 
 class OnedriveAPIServiceTest extends TestCase {
@@ -111,11 +118,136 @@ class OnedriveAPIServiceTest extends TestCase {
 
 		$sink = fopen('php://temp', 'w+');
 		$result = $this->apiService->fileRequest($url, $sink);
-		fclose($sink);
 
 		$this->assertArrayHasKey('error', $result);
 		$this->assertStringNotContainsString('SECRETTOKEN', $result['error']);
 		$this->assertStringContainsString('<url removed>', $result['error']);
+	}
+
+	public static function busyAnswers(): array {
+		$page = str_repeat('try again in a few minutes ', 300);
+		return [
+			'503, a file smaller than the page' => [[503], $page, 'the content'],
+			'429, a file smaller than the page' => [[429], $page, 'the content'],
+			'504, a file larger than the page' => [[504], $page, str_repeat('the content', 1000)],
+			'twice, and an empty file' => [[503, 429], $page, ''],
+		];
+	}
+
+	#[DataProvider('busyAnswers')]
+	public function testABusyAnswerIsNotWrittenIntoTheFile(array $statuses, string $page, string $content): void {
+		$answers = array_map(static fn (int $status) => new Response($status, [], $page), $statuses);
+
+		[$result, $written] = $this->download([...$answers, new Response(200, [], $content)]);
+
+		$this->assertSame(['success' => true, 'size' => strlen($content)], $result);
+		$this->assertSame($content, $written);
+	}
+
+	public function testTheBodyOfAnErrorIsNotWrittenIntoTheFile(): void {
+		[$result, $written] = $this->download([new Response(404, [], 'not found')]);
+
+		$this->assertArrayHasKey('error', $result);
+		$this->assertSame('', $written);
+	}
+
+	public function testGuzzleCannotRewindTheFile(): void {
+		$seekable = null;
+		$this->client->method('get')->willReturnCallback(function (string $url, array $options) use (&$seekable): IResponse {
+			$seekable = Utils::streamFor($options['sink'])->isSeekable();
+			return $this->createMock(IResponse::class);
+		});
+		$this->apiService->fileRequest('https://my.example.org/file', fopen('php://temp', 'w+'));
+
+		$this->assertFalse($seekable, 'a rewind after the download breaks a file on an encrypted or an SFTP storage');
+	}
+
+	public function testTheTargetOfARedirectIsWrittenAndNotItsPage(): void {
+		[$result, $written] = $this->download([
+			new Response(302, ['Location' => 'https://other.example.org/file'], str_repeat('the file has moved ', 100)),
+			new Response(200, [], 'the content'),
+		]);
+
+		$this->assertSame(['success' => true, 'size' => 11], $result);
+		$this->assertSame('the content', $written);
+	}
+
+	public function testTheSizeIsTheOneOfAllPiecesOfTheFile(): void {
+		$this->client->method('get')->willReturnCallback(function (string $url, array $options): IResponse {
+			$options['on_headers'](new Response(200));
+			$options['sink']->write('the first piece, ');
+			$options['sink']->write('the second');
+			return $this->createMock(IResponse::class);
+		});
+
+		$result = $this->apiService->fileRequest('https://my.example.org/file', fopen('php://temp', 'w+'));
+
+		$this->assertSame(['success' => true, 'size' => 27], $result);
+	}
+
+	public function testAnAnswerWithoutTheFileIsAnError(): void {
+		[$result, $written] = $this->download([new Response(304)]);
+
+		$this->assertArrayHasKey('error', $result);
+		$this->assertSame('', $written);
+	}
+
+	public function testAWriteThatIsCutShortIsAnError(): void {
+		stream_wrapper_register('fullstorage', FullStorage::class);
+		try {
+			[$result] = $this->download([new Response(200, [], 'the content')], 'fullstorage://file');
+		} finally {
+			stream_wrapper_unregister('fullstorage');
+		}
+
+		$this->assertArrayHasKey('error', $result);
+	}
+
+	/**
+	 * Let the service download a file, with its own retries, from a server that gives these answers.
+	 *
+	 * @param Response[] $answers
+	 * @param ?string $target what to write into, a temporary file by default
+	 * @return array{array, string} the result and what the temporary file holds
+	 */
+	private function download(array $answers, ?string $target = null): array {
+		$this->client->method('get')->willReturnCallback(
+			function (string $url, array $options) use (&$answers): IResponse {
+				// what Guzzle's curl handler does with an answer, there is no server here
+				$options['handler']->setHandler(static function (RequestInterface $request, array $options) use (&$answers) {
+					$answer = array_shift($answers);
+					$sink = Utils::streamFor($options['sink']);
+					if (isset($options['on_headers'])) {
+						$options['on_headers']($answer);
+					}
+					$body = (string)$answer->getBody();
+					if ($body !== '' && $sink->write($body) !== strlen($body)) {
+						return Create::rejectionFor(new RequestException('cURL error 23: Failed writing received data', $request));
+					}
+					if ($sink->isSeekable()) {
+						$sink->rewind();
+					}
+					return Create::promiseFor($answer->withBody($sink));
+				});
+				// the retries wait before they try again
+				$options['handler']->push(static fn (callable $next) => static function (RequestInterface $request, array $options) use ($next) {
+					unset($options['delay']);
+					return $next($request, $options);
+				});
+				$answer = (new Client())->get($url, $options);
+				$response = $this->createMock(IResponse::class);
+				$response->method('getStatusCode')->willReturn($answer->getStatusCode());
+				return $response;
+			}
+		);
+		$file = (string)tempnam(sys_get_temp_dir(), 'onedrive');
+		try {
+			$result = $this->apiService->fileRequest('https://my.example.org/file', fopen($target ?? $file, 'w'));
+			$this->assertSame([], $answers, 'every answer was asked for');
+			return [$result, (string)file_get_contents($file)];
+		} finally {
+			unlink($file);
+		}
 	}
 
 	public function testRequestsGoToMicrosoftGraphByDefault(): void {
@@ -154,5 +286,29 @@ class OnedriveAPIServiceTest extends TestCase {
 
 		$this->apiService->request('user1', $endPoint);
 		return $requested;
+	}
+}
+
+/**
+ * A stream that is full after a few bytes.
+ */
+class FullStorage {
+	/** @var ?resource */
+	public $context;
+
+	private int $free = 4;
+
+	public function stream_open(string $path, string $mode, int $options, ?string &$openedPath): bool {
+		return true;
+	}
+
+	public function stream_write(string $data): int {
+		$written = min(strlen($data), $this->free);
+		$this->free -= $written;
+		return $written;
+	}
+
+	public function stream_eof(): bool {
+		return false;
 	}
 }

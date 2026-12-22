@@ -38,6 +38,9 @@
 				<referencedClass name="GuzzleHttp\Exception\ClientException" />
 				<referencedClass name="GuzzleHttp\Exception\ConnectException" />
 				<referencedClass name="GuzzleHttp\HandlerStack" />
+				<referencedClass name="GuzzleHttp\Psr7\FnStream" />
+				<referencedClass name="GuzzleHttp\Psr7\NoSeekStream" />
+				<referencedClass name="GuzzleHttp\Psr7\Utils" />
 				<referencedClass name="OC" />
 				<referencedClass name="OC_Util" />
 				<referencedClass name="OC\Collaboration\Reference\LinkReferenceProvider" />

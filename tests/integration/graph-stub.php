@@ -38,9 +38,12 @@
  *   listing:<path>#<page>  the listing page answers after that time
  *   folder:<path>  the folder itself, asked for at the end of its import, answers after that time
  *
- * Any /control call ends the waits under way, /control/release does nothing else.
+ * Another /control/slow call ends the waits under way, /control/release does nothing else.
  *
- * /control/manifest lists the files of the drive in use, with their ids, sizes and SHA-1 hashes.
+ * /control/busy?what=<path> answers the next download of that file with a 503 and an error page of BUSY_PAGE_SIZE bytes.
+ *
+ * /control/manifest lists the files of the drive in use, with their ids, sizes and SHA-1 hashes, and says for how many
+ * files the "busy" answer has not been asked for yet.
  */
 
 // the router of a development server is the only thing this is ever meant to be
@@ -50,6 +53,8 @@ if (PHP_SAPI !== 'cli-server') {
 }
 
 const MODIFIED = '2026-09-01T10:00:00Z';
+
+const BUSY_PAGE_SIZE = 8000;
 
 /** Every file of the fake drive, with what its download URLs should answer. */
 const FILES = [
@@ -147,11 +152,21 @@ function controlFile(string $what): string {
 	return sys_get_temp_dir() . '/graph-stub-' . $what . '-' . ($_SERVER['SERVER_PORT'] ?? 'x');
 }
 
+/** The file that says that the next download of $path gets a "busy" answer. */
+function busyFlag(string $path): string {
+	return controlFile('busy-' . interruptId($path));
+}
+
+/** @return string[] the flags of the "busy" answers that were not asked for yet */
+function busyFlags(): array {
+	return array_values(array_filter(array_map(busyFlag(...), array_keys(INTERRUPT_SIZES)), file_exists(...)));
+}
+
 function interruptDriveInUse(): bool {
 	return @file_get_contents(controlFile('drive')) === 'interrupt';
 }
 
-/** The slowed points the test set, and a number that changes with every /control call. */
+/** The slowed points the test set, and the number of /control/slow and /control/release calls since the drive was set. */
 function slowState(): array {
 	$state = json_decode(@file_get_contents(controlFile('slow')) ?: '{}', true);
 	return ['points' => $state['points'] ?? [], 'generation' => $state['generation'] ?? 0];
@@ -162,12 +177,12 @@ function slowness(string $point): float {
 	return (float)(slowState()['points'][$point] ?? 0);
 }
 
-/** Whether the test changed the control state since $generation, which ends a wait. */
+/** Whether the test ended the waits since $generation. */
 function released(int $generation): bool {
 	return slowState()['generation'] !== $generation;
 }
 
-/** Wait as long as the test asked for at this point, saying so in the log; a /control call ends the wait. */
+/** Wait at this point for as long as the test asked for, or until a /control call ends the wait. The log says so. */
 function pause(string $point): void {
 	$seconds = slowness($point);
 	if ($seconds <= 0) {
@@ -182,6 +197,14 @@ function pause(string $point): void {
 }
 
 function serveInterruptDownload(string $path): void {
+	$busy = busyFlag($path);
+	if (@unlink($busy)) {
+		http_response_code(503);
+		header('Retry-After: 1');
+		logRequest(503);
+		echo str_pad('try again in a few minutes', BUSY_PAGE_SIZE, '.');
+		return;
+	}
 	$content = interruptContent($path);
 	header('Content-Type: application/octet-stream');
 	header('Content-Length: ' . strlen($content));
@@ -305,6 +328,7 @@ if ($path === '/control/repair-drive') {
 	@unlink(brokenDriveFlag());
 	@unlink(controlFile('drive'));
 	@unlink(controlFile('slow'));
+	array_map(unlink(...), busyFlags());
 	respond(['broken' => false]);
 	return;
 }
@@ -312,6 +336,7 @@ if ($path === '/control/use-drive') {
 	$name = ($_GET['name'] ?? '') === 'interrupt' ? 'interrupt' : 'default';
 	file_put_contents(controlFile('drive'), $name);
 	@unlink(controlFile('slow'));
+	array_map(unlink(...), busyFlags());
 	respond(['drive' => $name]);
 	return;
 }
@@ -326,8 +351,13 @@ if ($path === '/control/slow' || $path === '/control/release') {
 	respond($state);
 	return;
 }
+if ($path === '/control/busy') {
+	touch(busyFlag((string)($_GET['what'] ?? '')));
+	respond(['busy' => $_GET['what'] ?? '']);
+	return;
+}
 if ($path === '/control/manifest') {
-	respond(['files' => interruptDriveInUse() ? interruptManifest() : []]);
+	respond(['files' => interruptDriveInUse() ? interruptManifest() : [], 'busy' => count(busyFlags())]);
 	return;
 }
 
