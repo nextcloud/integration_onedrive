@@ -471,9 +471,9 @@ class OnedriveStorageAPIService {
 			try {
 				$result = $this->importFiles($userId, $targetPath, $batchSize, $alreadyImportedSize, $alreadyImportedNumber, $importTree);
 			} catch (Exception|Throwable $e) {
-				$this->logger->error('OneDrive import job failed: ' . $e->getMessage(), ['app' => Application::APP_ID, 'exception' => $e]);
+				$this->logger->error('OneDrive import job failed: ' . $this->reasonOf($e), ['app' => Application::APP_ID, 'exception' => $e]);
 				$result = [
-					'error' => $e->getMessage(),
+					'error' => $this->reasonOf($e),
 				];
 			}
 		}
@@ -880,7 +880,7 @@ class OnedriveStorageAPIService {
 		} catch (LockedException) {
 			return self::UNFINISHED_LOCKED;
 		} catch (Exception $e) {
-			$this->logger->warning('OneDrive could not delete ' . $path . ', which it cut: ' . ($e->getMessage() ?: $e::class), ['app' => Application::APP_ID]);
+			$this->logger->warning('OneDrive could not delete ' . $path . ', which it cut: ' . $this->reasonOf($e), ['app' => Application::APP_ID]);
 			return self::UNFINISHED_KEPT;
 		}
 	}
@@ -935,8 +935,8 @@ class OnedriveStorageAPIService {
 			return $this->root->getUserFolder($userId)->get($this->getTargetPath($userId))->getPath() === $target;
 		} catch (NotFoundException) {
 			return false;
-		} catch (StorageNotAvailableException) {
-			// not looked up, compared as it is set
+		} catch (Exception) {
+			// its storage cannot be asked: compared as it is set
 			return $this->normalizeUnicode($this->root->getUserFolder($userId)->getPath() . $this->getTargetPath($userId)) === $target;
 		}
 	}
@@ -986,6 +986,13 @@ class OnedriveStorageAPIService {
 	}
 
 	/**
+	 * What to log of an error: the server throws some without a message, as for a storage that is not available.
+	 */
+	private function reasonOf(Throwable $e): string {
+		return $e->getMessage() ?: $e::class;
+	}
+
+	/**
 	 * The folder of the user the import writes into, relative to the user folder.
 	 */
 	private function getTargetPath(string $userId): string {
@@ -997,11 +1004,11 @@ class OnedriveStorageAPIService {
 				$this->logger->error('Target path ' . $targetPath . 'is shared, resorting to user root folder');
 				return '/';
 			}
-		} catch (NotFoundException|StorageNotAvailableException) {
-			// noop, folder doesn't exist, or the import ends on the error when it writes into it
 		} catch (NotPermittedException) {
 			$this->logger->error('Cannot determine if target path ' . $targetPath . 'is shared, resorting to root folder');
 			return '/';
+		} catch (Exception) {
+			// the folder does not exist, or its storage cannot be asked: an import that writes into it ends on that error
 		}
 		return $targetPath;
 	}
@@ -1198,7 +1205,7 @@ class OnedriveStorageAPIService {
 				}
 			}
 			if ($pageSkipped > 0 && !$walkingThePageAgain) {
-				// one write per listing page, skipped files are frequent on re-imports
+				// once per listing page, not per file: skipped files are frequent on re-imports
 				$this->saveProgress($userId, $importTree);
 				$nbSkipped = (int)$this->config->getUserValue($userId, Application::APP_ID, 'nb_skipped_files', '0');
 				$this->config->setUserValue($userId, Application::APP_ID, 'nb_skipped_files', (string)($nbSkipped + $pageSkipped));
