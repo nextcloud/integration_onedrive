@@ -109,6 +109,9 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 	/** @var string[] the batch is killed when it looks up the first of these files, then the next one, ... */
 	private array $killWhenLookingUp = [];
 
+	/** @var string[] the files whose downloads fail */
+	private array $failingDownloads = [];
+
 	/** @var string[] the file names the server refuses to create */
 	private array $refusedNames = [];
 
@@ -643,6 +646,9 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 					// the cut file stays locked by the dead process
 					$this->lockedFiles[] = '/' . basename($url);
 					throw new KilledBatch();
+				}
+				if (in_array(basename($url), $this->failingDownloads, true)) {
+					return ['error' => 'the download failed'];
 				}
 				return ['success' => true];
 			}
@@ -1709,6 +1715,50 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 		$this->configStore['onedrive_output_dir'] = "/Cafe\u{301}";
 		$this->configCache = null;
 		$this->assertTrue($method->invoke($this->service, 'user1', ['target' => "/user1/files/Caf\u{e9}"]));
+	}
+
+	public static function storagesThatCannotBeAsked(): array {
+		return [
+			'away' => ['away', StorageNotAvailableException::class],
+			'refuses the login' => ['login', 'Unauthorized'],
+		];
+	}
+
+	#[DataProvider('storagesThatCannotBeAsked')]
+	public function testAnImportEndsWithANotificationWhenItsStorageCannotBeAsked(string $why, string $reason): void {
+		$this->statefulDriveWithTwoRootPages(200);
+		$this->configStore['importing_onedrive'] = '1';
+		$this->logKilledBatches();
+		$notified = null;
+		$this->captureNotification($notified);
+		$this->deleteRefused = $why;
+
+		$this->service->importOnedriveJob('user1');
+
+		$this->assertSame('import_onedrive_stopped', $notified['subject'] ?? null);
+		$this->assertSame('0', $this->configStore['importing_onedrive']);
+		$this->assertContains('OneDrive import of user1 stopped: ' . $reason, $this->errors);
+	}
+
+	public function testAnImportFolderTheUserMayNotReadIsReplacedWithTheRoot(): void {
+		$this->useStatefulConfig([]);
+		$userFolder = $this->createUserFolderMock();
+		$userFolder->method('get')->willThrowException(new NotPermittedException());
+		$this->rootFolder->method('getUserFolder')->willReturn($userFolder);
+
+		$this->assertSame('/', (new ReflectionMethod(OnedriveStorageAPIService::class, 'getTargetPath'))->invoke($this->service, 'user1'));
+	}
+
+	public function testAFileThatFailedIsNotTakenForTheOneAKilledBatchWasWriting(): void {
+		$this->statefulDriveWithTwoRootPages(200);
+		$this->configStore['importing_onedrive'] = '1';
+		$this->failingDownloads = ['second-page-2.jpg'];
+		$this->killTheBatchWhileListing('me/drive/root:%2Fsub:/children');
+
+		$this->assertSame(1, $this->runTheImportJob(1));
+
+		$this->assertSame('1', $this->configStore['nb_failed_files']);
+		$this->assertArrayNotHasKey('onedrive_import_downloading', $this->configStore);
 	}
 
 	public function testOnlyTheFolderOfACutFileThatIsStillThereGetsNoDate(): void {
@@ -3305,8 +3355,19 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 		$this->assertArrayNotHasKey('onedrive_import_cut_file', $this->configStore);
 	}
 
-	public function testACancelledImportWaitsForTheServersDefaultLockTimeout(): void {
-		$this->config->method('getSystemValueInt')->willReturnArgument(1);
+	public static function lockTimeouts(): array {
+		return [
+			// a quarter of an hour is added to each
+			'the default, an hour' => [null, 3000, 4501],
+			'two minutes, set by the admin' => [120, 1000, 1021],
+		];
+	}
+
+	#[DataProvider('lockTimeouts')]
+	public function testACancelledImportWaitsForTheServersLockTimeout(?int $ttl, int $waits, int $over): void {
+		$this->config->method('getSystemValueInt')->willReturnCallback(
+			static fn (string $key, int $default = 0): int => $key === 'filelocking.ttl' ? $ttl ?? $default : $default
+		);
 		$this->statefulDriveWithTwoRootPages(200);
 		$this->configStore['importing_onedrive'] = '1';
 		$this->killTheBatchWhileDownloading('second-page-2.jpg');
@@ -3314,8 +3375,7 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 		$this->runTheImportJob(1);
 		$this->configStore['importing_onedrive'] = '0';
 		$unfinished = json_decode($this->configStore['onedrive_import_downloading'], true);
-		// locked for longer than a quarter of an hour, but not yet for the hour of the default lock timeout
-		$unfinished['since'] = time() - 3000;
+		$unfinished['since'] = time() - $waits;
 		$this->configStore['onedrive_import_downloading'] = json_encode($unfinished);
 
 		$this->service->importOnedriveJob('user1');
@@ -3323,7 +3383,7 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 		$this->assertArrayHasKey('onedrive_import_downloading', $this->configStore, 'it still waits');
 		$this->assertSame('1', $this->configStore['onedrive_import_running']);
 
-		$unfinished['since'] = time() - 3600 - 900 - 1;
+		$unfinished['since'] = time() - $over;
 		$this->configStore['onedrive_import_downloading'] = json_encode($unfinished);
 		$this->service->importOnedriveJob('user1');
 
