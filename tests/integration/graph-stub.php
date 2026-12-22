@@ -24,9 +24,23 @@
  *   sub/         a folder, holding nested.txt, which downloads
  *
  * A request to /control/break-drive makes the drive itself unreachable, which is how an
- * import that stops before it is finished is produced.
+ * import that stops before it is finished is produced. /control/repair-drive undoes that and
+ * every other /control setting below.
  *
  * The first listing page carries an @odata.nextLink, so paging is covered as well.
+ *
+ * /control/use-drive?name=interrupt swaps in a bigger drive for the tests that kill an import
+ * while it runs: nested folders, listings in two pages and files of up to a few MB, see
+ * INTERRUPT_DRIVE. /control/slow?what=<point>&seconds=<n> makes one point of it take that long,
+ * so that a test can kill the import right there:
+ *
+ *   download:<path>  the file is sent in small pieces spread over that time
+ *   listing:<path>#<page>  the listing page answers after that time
+ *   folder:<path>  the folder itself, asked for at the end of its import, answers after that time
+ *
+ * Any /control call ends the waits under way, /control/release does nothing else.
+ *
+ * /control/manifest lists the files of the drive in use, with their ids, sizes and SHA-1 hashes.
  */
 
 // the router of a development server is the only thing this is ever meant to be
@@ -70,6 +84,162 @@ function folderItem(string $name): array {
 		'lastModifiedDateTime' => MODIFIED,
 		'folder' => ['childCount' => 1],
 	];
+}
+
+/**
+ * The drive of the kill tests: every folder with its listing pages, a trailing slash marks a
+ * sub-folder. File contents are derived from their paths, see interruptContent().
+ */
+const INTERRUPT_DRIVE = [
+	'' => [['a.txt', 'b.bin', 'docs/'], ['big.bin', 'notes é.txt', 'photos/']],
+	'/docs' => [['d1.txt', 'd2.txt', 'deep/']],
+	'/docs/deep' => [['e.bin']],
+	'/photos' => [['p1.jpg', 'p2.jpg'], ['p3.jpg', 'p4.jpg']],
+];
+
+/** The size of each file of INTERRUPT_DRIVE, in bytes. */
+const INTERRUPT_SIZES = [
+	'/a.txt' => 1000,
+	'/b.bin' => 200000,
+	'/big.bin' => 2000000,
+	'/notes é.txt' => 5000,
+	'/docs/d1.txt' => 10000,
+	'/docs/d2.txt' => 0,
+	'/docs/deep/e.bin' => 300000,
+	'/photos/p1.jpg' => 100000,
+	'/photos/p2.jpg' => 150000,
+	'/photos/p3.jpg' => 2500000,
+	'/photos/p4.jpg' => 50000,
+];
+
+function interruptContent(string $path): string {
+	$size = INTERRUPT_SIZES[$path];
+	return substr(str_repeat(hash('sha256', $path, true), intdiv($size, 32) + 1), 0, $size);
+}
+
+function interruptId(string $path): string {
+	return 'i' . substr(md5($path), 0, 12);
+}
+
+function interruptPathOf(string $id): ?string {
+	foreach (array_keys(INTERRUPT_SIZES) as $path) {
+		if (interruptId($path) === $id) {
+			return $path;
+		}
+	}
+	return null;
+}
+
+function interruptItem(string $path, string $source = 'listing'): array {
+	$content = interruptContent($path);
+	return [
+		'id' => interruptId($path),
+		'name' => basename($path),
+		'size' => strlen($content),
+		'lastModifiedDateTime' => MODIFIED,
+		'file' => ['mimeType' => 'application/octet-stream', 'hashes' => ['sha1Hash' => strtoupper(sha1($content))]],
+		'@microsoft.graph.downloadUrl' => baseUrl() . '/download/' . interruptId($path) . '?source=' . $source,
+	];
+}
+
+/** The state the test set through /control, kept in a file next to the broken drive flag. */
+function controlFile(string $what): string {
+	return sys_get_temp_dir() . '/graph-stub-' . $what . '-' . ($_SERVER['SERVER_PORT'] ?? 'x');
+}
+
+function interruptDriveInUse(): bool {
+	return @file_get_contents(controlFile('drive')) === 'interrupt';
+}
+
+/** The slowed points the test set, and a number that changes with every /control call. */
+function slowState(): array {
+	$state = json_decode(@file_get_contents(controlFile('slow')) ?: '{}', true);
+	return ['points' => $state['points'] ?? [], 'generation' => $state['generation'] ?? 0];
+}
+
+/** How long the test asked the given point of the drive to take, in seconds. */
+function slowness(string $point): float {
+	return (float)(slowState()['points'][$point] ?? 0);
+}
+
+/** Whether the test changed the control state since $generation, which ends a wait. */
+function released(int $generation): bool {
+	return slowState()['generation'] !== $generation;
+}
+
+/** Wait as long as the test asked for at this point, saying so in the log; a /control call ends the wait. */
+function pause(string $point): void {
+	$seconds = slowness($point);
+	if ($seconds <= 0) {
+		return;
+	}
+	error_log('stub WAIT ' . $point);
+	$generation = slowState()['generation'];
+	$until = microtime(true) + $seconds;
+	while (microtime(true) < $until && !released($generation)) {
+		usleep(200000);
+	}
+}
+
+function serveInterruptDownload(string $path): void {
+	$content = interruptContent($path);
+	header('Content-Type: application/octet-stream');
+	header('Content-Length: ' . strlen($content));
+	logRequest(200);
+	$seconds = slowness('download:' . $path);
+	if ($seconds <= 0) {
+		echo $content;
+		return;
+	}
+	error_log('stub WAIT download:' . $path);
+	$generation = slowState()['generation'];
+	// small pieces spread over the requested time, so that the file grows on the other end
+	$pieces = str_split($content, 16384) ?: [''];
+	$pause = (int)($seconds * 1000000 / count($pieces));
+	foreach ($pieces as $piece) {
+		echo $piece;
+		flush();
+		if (connection_aborted() || released($generation)) {
+			return;
+		}
+		usleep($pause);
+	}
+}
+
+function serveInterruptListing(string $folder): void {
+	$pages = INTERRUPT_DRIVE[$folder] ?? null;
+	if ($pages === null) {
+		respond(['error' => ['code' => 'itemNotFound', 'message' => $folder]], 404);
+		return;
+	}
+	$token = $_GET['$skiptoken'] ?? '';
+	$page = $token === '' ? 1 : (int)substr($token, strlen('page'));
+	if ($page < 1 || $page > count($pages)) {
+		respond(['error' => ['code' => 'invalidRequest', 'message' => 'bad skiptoken']], 400);
+		return;
+	}
+	pause('listing:' . $folder . '#' . $page);
+	$items = [];
+	foreach ($pages[$page - 1] as $name) {
+		$items[] = str_ends_with($name, '/')
+			? folderItem(rtrim($name, '/'))
+			: interruptItem($folder . '/' . $name);
+	}
+	$body = ['value' => $items];
+	if ($page < count($pages)) {
+		$listing = $folder === '' ? 'root' : 'root:' . rawurlencode($folder) . ':';
+		$body['@odata.nextLink'] = baseUrl() . '/v1.0/me/drive/' . $listing . '/children?$skiptoken=page' . ($page + 1);
+	}
+	respond($body);
+}
+
+function interruptManifest(): array {
+	$files = [];
+	foreach (array_keys(INTERRUPT_SIZES) as $path) {
+		$content = interruptContent($path);
+		$files[] = ['path' => ltrim($path, '/'), 'id' => interruptId($path), 'size' => strlen($content), 'sha1' => sha1($content)];
+	}
+	return $files;
 }
 
 function baseUrl(): string {
@@ -131,8 +301,33 @@ if ($path === '/control/break-drive') {
 	return;
 }
 if ($path === '/control/repair-drive') {
+	// back to the drive as it starts, whatever an earlier run left behind
 	@unlink(brokenDriveFlag());
+	@unlink(controlFile('drive'));
+	@unlink(controlFile('slow'));
 	respond(['broken' => false]);
+	return;
+}
+if ($path === '/control/use-drive') {
+	$name = ($_GET['name'] ?? '') === 'interrupt' ? 'interrupt' : 'default';
+	file_put_contents(controlFile('drive'), $name);
+	@unlink(controlFile('slow'));
+	respond(['drive' => $name]);
+	return;
+}
+if ($path === '/control/slow' || $path === '/control/release') {
+	// every call ends the waits under way, which stand for requests of a cron process that was killed
+	$state = slowState();
+	if ($path === '/control/slow') {
+		$state['points'][(string)($_GET['what'] ?? '')] = (float)($_GET['seconds'] ?? 0);
+	}
+	$state['generation']++;
+	file_put_contents(controlFile('slow'), json_encode($state));
+	respond($state);
+	return;
+}
+if ($path === '/control/manifest') {
+	respond(['files' => interruptDriveInUse() ? interruptManifest() : []]);
 	return;
 }
 
@@ -143,6 +338,11 @@ if (!str_starts_with($path, '/download/') && !preg_match('/^bearer .+/i', $_SERV
 }
 
 if (preg_match('#^/download/([^/?]+)$#', $path, $matches)) {
+	$interruptPath = interruptDriveInUse() ? interruptPathOf($matches[1]) : null;
+	if ($interruptPath !== null) {
+		serveInterruptDownload($interruptPath);
+		return;
+	}
 	serveDownload($matches[1]);
 	return;
 }
@@ -158,9 +358,27 @@ if ($path === '/v1.0/me/drive') {
 }
 
 // the folder itself, asked for to copy its modification time
-if ($path === '/v1.0/me/drive/root' || preg_match('#^/v1\.0/me/drive/root:(/[^:]*):$#', $path)) {
+if ($path === '/v1.0/me/drive/root' || preg_match('#^/v1\.0/me/drive/root:(/[^:]*):$#', $path, $matches)) {
+	if (interruptDriveInUse()) {
+		pause('folder:' . ($matches[1] ?? ''));
+	}
 	respond(['id' => 'root', 'name' => 'root', 'lastModifiedDateTime' => MODIFIED, 'folder' => ['childCount' => 6]]);
 	return;
+}
+
+if (interruptDriveInUse()) {
+	if ($path === '/v1.0/me/drive/root/children') {
+		serveInterruptListing('');
+		return;
+	}
+	if (preg_match('#^/v1\.0/me/drive/root:(/[^:]*):/children$#', $path, $matches)) {
+		serveInterruptListing($matches[1]);
+		return;
+	}
+	if (preg_match('#^/v1\.0/me/drive/items/([^/]+)$#', $path, $matches) && interruptPathOf($matches[1]) !== null) {
+		respond(interruptItem((string)interruptPathOf($matches[1]), 'fresh'));
+		return;
+	}
 }
 
 // the listing of a folder, the root one in two pages

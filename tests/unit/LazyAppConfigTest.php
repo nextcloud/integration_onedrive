@@ -447,7 +447,7 @@ class LazyAppConfigTest extends TestCase {
 		$service->importOnedriveJob('user1');
 	}
 
-	public function testTheImportBatchSizeIsReadLazily(): void {
+	public function testTheImportSettingsAreReadLazily(): void {
 		$this->userValues = ['importing_onedrive' => '1'];
 		$userFolder = $this->createUserFolderMock();
 		$userFolder->method('nodeExists')->willReturn(true);
@@ -465,6 +465,7 @@ class LazyAppConfigTest extends TestCase {
 		$service->importOnedriveJob('user1');
 
 		$this->assertSame([
+			['get', 'import_job_timeout', true],
 			['get', 'import_batch_size', true],
 		], $this->appConfigCalls);
 	}

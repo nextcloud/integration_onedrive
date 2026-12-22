@@ -24,6 +24,30 @@ A single run of the file import job downloads 500 MB before it lets the next run
 occ config:app:set integration_onedrive import_batch_size --value 100000000 --lazy
 ```
 
+When the process of an import batch is killed, the next batch goes on where it stopped. About five minutes after a batch started, the next cron run checks whether it is still alive. It takes over when the process of the batch is gone, or when the batch showed no sign of life for an hour.
+
+In some cases the app cannot see that the batch is over, and waits for that hour:
+
+- the server was restarted since the batch started
+- the next cron run is on another machine or in another container than the batch was
+- PHP cannot see other processes: `open_basedir` does not allow `/proc`, `/proc` is mounted with `hidepid`, or one of the functions `getmypid`, `gethostname` and `readlink` is disabled
+- with AJAX or webcron, the batch ended, for example on a fatal error, but its web server process still runs
+
+A batch that was killed during a download also leaves a lock on the file it was writing. The import then waits until that lock expires, after `filelocking.ttl` seconds, an hour by default.
+
+To change the hour without a sign of life, in seconds:
+
+```
+occ config:app:set integration_onedrive import_job_timeout --value 1800 --lazy
+```
+
+Keep it well above the longest single step of a batch. A batch that works on one step for longer counts as dead, and a second one starts next to it. Two steps can take long:
+
+- A request to OneDrive: 30 seconds for each attempt. When OneDrive throttles the import or is unavailable, up to three more attempts follow, each after the wait OneDrive asks for. That can add minutes.
+- Writing a large file to an external or object storage, which can happen in one go after the download.
+
+A higher value applies at once. A lower one applies to the batches that start after the change.
+
 ### Audit log
 
 When the **admin_audit** app is enabled, the app writes these actions to the audit log. On Nextcloud 36 and later, the operation is in the `data.operation` field of the entry.
