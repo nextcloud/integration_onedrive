@@ -848,6 +848,10 @@ scenario_walk_locked_left() {
 		[ -n "$(setting "$USER_ID" onedrive_import_cut_file)" ] || problem "the walk did not wait for the locked cut file"
 		occ user:setting "$USER_ID" "$APP" onedrive_import_cut_file "$(setting "$USER_ID" onedrive_import_cut_file \
 			| php -r '$m = json_decode(stream_get_contents(STDIN), true); $m["since"] -= $argv[1] + 901; echo json_encode($m);' "$ttl")"
+		# one batch walks the rest, to the end of the root folder: there the server rescans the files of a folder that
+		# is given its date, the cut one too. And a batch that stops inside a page does not count the files of that
+		# page it found already there.
+		occ config:app:set "$APP" import_batch_size --value $((BATCH_SIZE * 100)) --lazy >/dev/null
 		curl -fs -G "$STUB/control/slow" --data-urlencode "what=download:/big.bin" --data-urlencode "seconds=0" >/dev/null
 		jobs_due_now
 		php -f cron.php >/dev/null 2>&1
@@ -857,8 +861,6 @@ scenario_walk_locked_left() {
 		clear_notifications
 		sleep $((ttl + 1))
 		expire_dead_locks
-		# one batch: a batch that stops inside a page does not count the files of that page it found already there
-		occ config:app:set "$APP" import_batch_size --value $((BATCH_SIZE * 100)) --lazy >/dev/null
 		occ "$APP:start-import" "$USER_ID"
 		cron_until_done "$RECOVERY_DEADLINE"
 		occ config:app:set "$APP" import_batch_size --value "$BATCH_SIZE" --lazy >/dev/null

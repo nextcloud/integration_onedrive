@@ -25,6 +25,7 @@ use OCP\Files\IRootFolder;
 use OCP\Files\InvalidPathException;
 use OCP\Files\IUserFolder;
 use OCP\Files\NotFoundException;
+use OCP\Files\NotPermittedException;
 use OCP\IConfig;
 use OCP\Lock\ILockingProvider;
 use OCP\Lock\LockedException;
@@ -117,6 +118,12 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 
 	/** Whether the user created a second import folder, /Elsewhere; its files are listed above as '/Elsewhere/...'. */
 	private bool $elsewhereExists = false;
+
+	/** @var string[] the folders the import set the date of, by their path in the target folder */
+	private array $touchedFolders = [];
+
+	/** How the storage refuses to delete a file: 'exception', or 'silent', without one. */
+	private ?string $deleteRefused = null;
 
 	/** How many folders without a file are nested in the folder of the first page, one in the other: d1, d2, ... */
 	private int $emptyFolders = 0;
@@ -636,6 +643,16 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 					}
 					return in_array($inTarget, $this->existingFiles, true);
 				});
+				// the server rescans the files of a folder it touches, locked or not: a cut one gets a new etag
+				$folder->method('touch')->willReturnCallback(function () use ($path, $space): void {
+					$this->touchedFolders[] = $space . $path;
+					foreach ($this->existingFiles as $file) {
+						if (dirname($file) === ($space . $path === '' ? '/' : $space . $path) && preg_match('/^etag-\d+$/', $this->etags[$file] ?? '') === 1) {
+							$this->etags[$file] = 'etag-rescanned';
+							$this->sizes[$file] = 100;
+						}
+					}
+				});
 				$folder->method('newFile')->willReturnCallback(function (string $name) use ($path, $space, $fileSize) {
 					if (in_array($name, $this->refusedNames, true)) {
 						throw new InvalidPathException('the server refuses ' . $name);
@@ -786,6 +803,12 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 			$this->claimHeldAtDelete[] = $this->claimHeld;
 			if (in_array($inTarget, $this->lockedFiles, true)) {
 				throw new LockedException($inTarget);
+			}
+			if ($this->deleteRefused === 'exception') {
+				throw new NotPermittedException('no delete permission');
+			}
+			if ($this->deleteRefused === 'silent') {
+				return;
 			}
 			$this->deletedFiles[] = $inTarget;
 			$this->existingFiles = array_values(array_diff($this->existingFiles, [$inTarget]));
@@ -1532,6 +1555,95 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 		$this->assertSame('0', $this->configStore['importing_onedrive']);
 	}
 
+	public static function cutFilesThatAreNotDeleted(): array {
+		$rows = [];
+		foreach (['the next batch', 'a batch that waited for its lock', 'the clean-up of a cancelled import', 'Start', 'an import that ends on an error'] as $by) {
+			foreach (['exception', 'silent'] as $how) {
+				foreach (['/OneDrive import', '/Elsewhere'] as $folder) {
+					$rows[$by . ', ' . $how . ', next import into ' . $folder] = [$by, $how, $folder];
+				}
+			}
+		}
+		return $rows;
+	}
+
+	/**
+	 * A cut file its storage does not delete is never taken for a complete one: every import into its folder says it
+	 * could not download it, until one of the next Starts gets to delete it and the import downloads it.
+	 */
+	#[DataProvider('cutFilesThatAreNotDeleted')]
+	public function testACutFileThatIsNotDeletedIsCountedUntilItIs(string $by, string $how, string $folder): void {
+		$this->statefulDriveWithTwoRootPages(200);
+		$this->configStore['importing_onedrive'] = '1';
+		$warnings = [];
+		$this->logger->method('warning')->willReturnCallback(static function (string $message) use (&$warnings): void {
+			$warnings[] = $message;
+		});
+		$first = null;
+		$this->captureNotification($first);
+		if ($by === 'an import that ends on an error') {
+			$this->beforeConfigSet = function (string $key): void {
+				if ($key === 'nb_imported_files' && in_array('second-page-2.jpg', $this->downloadedFiles, true)) {
+					$this->beforeConfigSet = null;
+					$this->etags['/second-page-2.jpg'] = json_decode($this->configStore['onedrive_import_downloading'], true)['etag'];
+					$this->sizes['/second-page-2.jpg'] = 0;
+					throw new \RuntimeException('the database went away');
+				}
+			};
+			$this->deleteRefused = $how;
+			$this->runTheImportJob(1);
+		} else {
+			$this->killTheBatchWhileDownloading('second-page-2.jpg');
+			$this->deadLocksStay = $by === 'a batch that waited for its lock';
+			$this->runTheImportJob(1);
+			$this->killTheBatchWhileDownloading(null);
+			if ($by === 'a batch that waited for its lock') {
+				$this->runTheImportJob(1);
+				$this->assertArrayHasKey('onedrive_import_cut_file', $this->configStore);
+				$this->lockedFiles = [];
+			}
+			$this->deleteRefused = $how;
+			if ($by === 'the next batch' || $by === 'a batch that waited for its lock') {
+				$this->runTheImportJob();
+				$this->assertSame(['second-page-2.jpg'], $first['failedFiles'], json_encode($first));
+			} else {
+				$this->configStore['importing_onedrive'] = '0';
+				if ($by === 'the clean-up of a cancelled import') {
+					$this->service->importOnedriveJob('user1');
+				}
+			}
+		}
+		if ($by !== 'Start') {
+			$this->assertArrayHasKey('onedrive_import_left_file', $this->configStore, 'noted for the next Start');
+		}
+
+		// still not deleted: an import into the file's folder counts it, one into another folder does not
+		$this->configStore['onedrive_output_dir'] = $folder;
+		$second = null;
+		$this->captureNotification($second);
+		$this->service->startImportOnedrive('user1');
+		$this->assertNotEmpty(preg_grep('#could not delete /user1/files/OneDrive import/second-page-2.jpg, which it cut#', $warnings), implode(PHP_EOL, $warnings));
+		$own = $folder === '/OneDrive import';
+		$this->assertSame($own ? '1' : '0', $this->configStore['nb_failed_files']);
+		$this->runTheImportJob();
+		$this->assertSame([], $this->deletedFiles);
+		$this->assertArrayHasKey('onedrive_import_left_file', $this->configStore, 'noted as long as it is there');
+		$this->assertSame(!$own, in_array('/Elsewhere', $this->touchedFolders, true));
+		$this->assertNotContains('', $this->touchedFolders, 'the folder of the cut file gets no date while that is there');
+
+		// deleted at last, and downloaded again
+		$this->deleteRefused = null;
+		$this->configStore['onedrive_output_dir'] = '/OneDrive import';
+		$this->downloadedFiles = [];
+		$this->service->startImportOnedrive('user1');
+		$this->assertSame('0', $this->configStore['nb_failed_files']);
+		$this->runTheImportJob();
+		$this->assertSame(['/second-page-2.jpg'], $this->deletedFiles);
+		$this->assertContains('second-page-2.jpg', $this->downloadedFiles);
+		$this->assertArrayNotHasKey('onedrive_import_left_file', $this->configStore);
+		$this->assertContains('', $this->touchedFolders, 'the next import sets the date');
+	}
+
 	public function testABatchKilledInFoldersWithoutFilesGoesOnFromTheLastOne(): void {
 		$this->emptyFolders = 5;
 		$this->statefulDriveWithTwoRootPages(200);
@@ -1661,7 +1773,7 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 		}
 		$deletions = array_values(array_filter($infos, static fn (string $m): bool => str_contains($m, ' deleted ')));
 		$this->assertSame($deleted ? ['OneDrive import of user1 deleted /user1/files/OneDrive import/second-page-2.jpg, which it cut'] : [], $deletions, 'logged once deleted, and only then');
-		$this->assertArrayNotHasKey('onedrive_import_left_file', $this->configStore);
+		$this->assertSame($state === 'locked', isset($this->configStore['onedrive_import_left_file']), 'noted only while it is still the cut file');
 	}
 
 	public function testAFileTheUserReplacedAfterAKillIsLeftAlone(): void {
@@ -2780,7 +2892,7 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 		$this->assertSame(str_starts_with((string)$lock, 'gone') ? ['/second-page-2.jpg'] : [], $this->deletedFiles, 'only a cut file that did not change is deleted');
 		$this->assertSame($failed, $notified['nbFailed'], json_encode($notified));
 		$this->assertSame(3, $notified['nbImported'] + $notified['nbSkipped'] + $notified['nbFailed'], 'the three files of the drive, once each');
-		$this->assertArrayNotHasKey('onedrive_import_left_file', $this->configStore);
+		$this->assertSame($lock === 'stays', isset($this->configStore['onedrive_import_left_file']), 'noted only while it is still the cut file');
 	}
 
 	public function testAChangedCutFileOfAStartThatDiesAfterItsSettleIsCountedByTheNextStart(): void {
@@ -3219,6 +3331,7 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 	public function testAFileKilledBeforeItsIdWasNotedIsDeletedOnlyWhileEmpty(int $size, bool $deleted): void {
 		$this->useStatefulConfig([]);
 		$node = $this->createMock(File::class);
+		$node->method('getId')->willReturn(100);
 		$node->method('getSize')->willReturn($size);
 		$node->expects($deleted ? $this->once() : $this->never())->method('delete');
 		$target = $this->createMock(Folder::class);
@@ -3227,6 +3340,7 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 		$userFolder->method('getRelativePath')->willReturn('/OneDrive import/a.jpg');
 		$userFolder->method('get')->willReturnCallback(static fn (string $path) => $path === '/OneDrive import/a.jpg' ? $node : $target);
 		$this->rootFolder->method('getUserFolder')->willReturn($userFolder);
+		$this->rootFolder->method('getByIdInPath')->willReturn([]);
 		$method = new ReflectionMethod(OnedriveStorageAPIService::class, 'settleUnfinishedFile');
 
 		$this->assertSame($deleted ? 'gone' : 'foreign', $method->invoke($this->service, 'user1', ['path' => '/user1/files/OneDrive import/a.jpg']));

@@ -63,6 +63,8 @@ class OnedriveStorageAPIService {
 	private const UNFINISHED_COMPLETE = 'complete';
 	private const UNFINISHED_FOREIGN = 'foreign';
 	private const UNFINISHED_LOCKED = 'locked';
+	/** The import's own cut file, but the storage did not delete it: refused, or not reachable. */
+	private const UNFINISHED_KEPT = 'kept';
 	/** It changed after the import created it and is not the size of the drive's file: left as it is, never deleted. */
 	private const UNFINISHED_CHANGED = 'changed';
 	/** Locked, and kept marked until it can be settled, see settleDeadBatchFile(). */
@@ -229,12 +231,15 @@ class OnedriveStorageAPIService {
 			$this->config->deleteUserValue($userId, Application::APP_ID, 'import_tree');
 			$this->config->deleteUserValue($userId, Application::APP_ID, 'onedrive_import_interruptions');
 			$this->config->deleteUserValue($userId, Application::APP_ID, 'onedrive_import_counted');
-			// a cut file the previous import left as it is, and that is still changed or locked: the new import says so
-			// when it writes into the same folder, where it meets that file
+			// a cut file the previous import left, and that is still there: the new import says so when it writes into
+			// the same folder, where it meets that file
 			if ($left !== null && $this->writesIntoFolderOf($userId, $left)) {
 				$this->reportFileOnce($userId, (string)$left['path']);
 			}
-			$this->config->deleteUserValue($userId, Application::APP_ID, 'onedrive_import_left_file');
+			// kept while the file is still the cut one: a later Start may get to delete it
+			if ($left === null || $left['outcome'] === self::UNFINISHED_CHANGED) {
+				$this->config->deleteUserValue($userId, Application::APP_ID, 'onedrive_import_left_file');
+			}
 			// last: a Start that dies before leaves no import in progress with the values of the previous one
 			$this->config->setUserValue($userId, Application::APP_ID, 'importing_onedrive', '1');
 			$this->jobList->add(ImportOnedriveJob::class, ['user_id' => $userId]);
@@ -276,9 +281,8 @@ class OnedriveStorageAPIService {
 	}
 
 	/**
-	 * Note a cut file left as it is, changed or locked, that no import counted: the next Start settles it again, see
-	 * settleLeftFile(), and counts it when the file is changed or locked by then and the new import writes into its
-	 * folder. A cancelled import ends without counting what it settles.
+	 * Note a cut file left as it is for the next Start, which settles it again, see settleLeftFile(), and counts it when
+	 * it is still left as it is and the new import writes into its folder.
 	 */
 	private function noteLeftFile(string $userId, array $unfinished): void {
 		unset($unfinished['nb'], $unfinished['size']);
@@ -287,9 +291,9 @@ class OnedriveStorageAPIService {
 
 	/**
 	 * Settle again the cut file of the left file note, see noteLeftFile(), as the file of a dead batch is: its lock
-	 * may be gone by now, and the user may have deleted, moved or replaced it. The note is deleted after the count.
+	 * may be gone by now, and the user may have deleted, moved or replaced it.
 	 *
-	 * @return ?array the note, when the file is still left as it is: changed, or locked
+	 * @return ?array the note with the 'outcome', when the file is still left as it is, see isLeft()
 	 */
 	private function settleLeftFile(string $userId): ?array {
 		$left = json_decode($this->config->getUserValue($userId, Application::APP_ID, 'onedrive_import_left_file'), true);
@@ -297,7 +301,14 @@ class OnedriveStorageAPIService {
 			return null;
 		}
 		$outcome = $this->settleUnfinishedFile($userId, $left);
-		return ($outcome === self::UNFINISHED_CHANGED || $outcome === self::UNFINISHED_LOCKED) ? $left : null;
+		return $this->isLeft($outcome) ? ['outcome' => $outcome] + $left : null;
+	}
+
+	/**
+	 * Whether a settled file is still there and not complete: changed, locked, or not deleted by its storage.
+	 */
+	private function isLeft(?string $outcome): bool {
+		return in_array($outcome, [self::UNFINISHED_CHANGED, self::UNFINISHED_LOCKED, self::UNFINISHED_KEPT], true);
 	}
 
 	/**
@@ -429,7 +440,8 @@ class OnedriveStorageAPIService {
 		// filesystem_check_changes, or on external storage, a lookup makes the server rescan it
 		$cutFileWaits = !$this->settleCutFileNote($userId, true, true);
 		// what follows looks folders up, after both settles
-		if ($takenOver === self::UNFINISHED_CHANGED && $unfinished !== null && $this->writesIntoFolderOf($userId, $unfinished)) {
+		if (($takenOver === self::UNFINISHED_CHANGED || $takenOver === self::UNFINISHED_KEPT)
+			&& $unfinished !== null && $this->writesIntoFolderOf($userId, $unfinished)) {
 			$this->reportFileOnce($userId, (string)$unfinished['path']);
 		}
 		// looked up after the settle: with filesystem_check_changes, or on external storage, a lookup of the folder
@@ -473,7 +485,7 @@ class OnedriveStorageAPIService {
 			if ($unfinished !== null) {
 				// the error came while this file was being written
 				$outcome = $this->settleUnfinishedFile($userId, $unfinished);
-				if ($outcome === self::UNFINISHED_CHANGED || $outcome === self::UNFINISHED_LOCKED) {
+				if ($this->isLeft($outcome)) {
 					$this->noteLeftFile($userId, $unfinished);
 				}
 				$this->config->deleteUserValue($userId, Application::APP_ID, 'onedrive_import_downloading');
@@ -693,7 +705,7 @@ class OnedriveStorageAPIService {
 					$this->addCountedFile($userId, (string)$unfinished['path']);
 				}
 			}
-			if ($importOver && ($locked || $outcome === self::UNFINISHED_CHANGED)) {
+			if ($outcome === self::UNFINISHED_KEPT || ($importOver && $this->isLeft($outcome))) {
 				if ($locked) {
 					$this->logger->warning('OneDrive import of ' . $userId . ' leaves ' . $unfinished['path'] . ' cut, it stays locked', ['app' => Application::APP_ID]);
 				}
@@ -713,8 +725,8 @@ class OnedriveStorageAPIService {
 	 * @param bool $wait whether a locked file keeps the note until it can be settled
 	 * @param bool $report whether the import in progress counts the file, see writesIntoFolderOf(): as imported when it
 	 *                     is complete, as one it could not download when it is left as it is; without, a file left as
-	 *                     it is is noted for the next Start, see noteLeftFile(), and a file left locked is noted also
-	 *                     with it: once unlocked, it may turn out unchanged, and is the next import's to download
+	 *                     it is is noted for the next Start, see noteLeftFile(), and one that did not change is noted
+	 *                     also with it: the next Start may get to delete it, for the next import to download
 	 * @return bool false while $wait and that file is locked by someone else
 	 */
 	private function settleCutFileNote(string $userId, bool $wait, bool $report): bool {
@@ -728,8 +740,8 @@ class OnedriveStorageAPIService {
 				}
 				$this->logger->warning('OneDrive import of ' . $userId . ' leaves ' . $cutFile['path'] . ' cut, it stays locked', ['app' => Application::APP_ID]);
 			}
-			$left = $outcome === self::UNFINISHED_LOCKED || $outcome === self::UNFINISHED_CHANGED;
-			if ($left && (!$report || $outcome === self::UNFINISHED_LOCKED)) {
+			$left = $this->isLeft($outcome);
+			if ($left && (!$report || $outcome !== self::UNFINISHED_CHANGED)) {
 				$this->noteLeftFile($userId, $cutFile);
 			}
 			// looked up after the settle
@@ -842,7 +854,15 @@ class OnedriveStorageAPIService {
 			if (!$own || $node === null) {
 				return $this->leaveForeignFile($userId, $path);
 			}
+			$id = $node->getId();
 			$node->delete();
+			foreach ($this->root->getByIdInPath($id, '/' . $userId . '/files') as $candidate) {
+				if ($candidate->getPath() === $path) {
+					// a storage can refuse a delete without an exception
+					$this->logger->warning('OneDrive could not delete ' . $path . ', which it cut', ['app' => Application::APP_ID]);
+					return self::UNFINISHED_KEPT;
+				}
+			}
 			$this->logger->info('OneDrive import of ' . $userId . ' deleted ' . $path . ', which it cut', ['app' => Application::APP_ID]);
 			return self::UNFINISHED_GONE;
 		} catch (NotFoundException) {
@@ -850,8 +870,8 @@ class OnedriveStorageAPIService {
 		} catch (LockedException) {
 			return self::UNFINISHED_LOCKED;
 		} catch (Exception $e) {
-			$this->logger->warning('OneDrive could not delete ' . $path . ': ' . $e->getMessage(), ['app' => Application::APP_ID]);
-			return self::UNFINISHED_FOREIGN;
+			$this->logger->warning('OneDrive could not delete ' . $path . ', which it cut: ' . $e->getMessage(), ['app' => Application::APP_ID]);
+			return self::UNFINISHED_KEPT;
 		}
 	}
 
@@ -1219,6 +1239,12 @@ class OnedriveStorageAPIService {
 	 * @throws PreConditionNotMetException
 	 */
 	private function touchFolder(string $userId, Folder $folder, string $onedrivePath): void {
+		$left = json_decode($this->config->getUserValue($userId, Application::APP_ID, 'onedrive_import_left_file'), true);
+		if (is_array($left) && dirname((string)($left['path'] ?? '')) === $this->normalizeUnicode($folder->getPath())) {
+			// The server rescans the files of a folder it touches, after which the cut file left in this one looks
+			// changed, and the next Start would not delete it. The next import sets the date.
+			return;
+		}
 		$encPath = rawurlencode($onedrivePath);
 		$reqPath = ($encPath === '')
 			? ''
