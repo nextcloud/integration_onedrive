@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 - Do not leave a part of the error page of a busy OneDrive in a small file
 - Import files into SFTP external storage, and into SMB external storage without the smbclient PHP extension; SMB still needs the extension when server-side encryption is enabled
 - Files that an earlier import broke with one of these bugs stay as they are, delete them and import again
+- Stop showing "undefined" at the end of an error message in the settings when there is no connection
 
 ## 3.7.0 - 2026-12-09
 

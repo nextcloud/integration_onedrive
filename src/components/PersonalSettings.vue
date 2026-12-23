@@ -281,7 +281,7 @@ export default {
 				})
 				.catch((error) => {
 					showError(t('integration_onedrive', 'Failed to save OneDrive options')
-						+ ': ' + error.response?.request?.responseText)
+						+ ': ' + (error.response?.request?.responseText ?? ''))
 				})
 				.then(() => {
 				})
@@ -328,7 +328,7 @@ export default {
 				}
 			}).catch((error) => {
 				showError(t('integration_onedrive', 'Failed to save OneDrive OAuth state')
-					+ ': ' + error.response?.request?.responseText)
+					+ ': ' + (error.response?.request?.responseText ?? ''))
 			})
 		},
 
@@ -342,7 +342,7 @@ export default {
 				})
 				.catch((error) => {
 					showError(t('integration_onedrive', 'Failed to get OneDrive storage information')
-						+ ': ' + error.response?.request?.responseText)
+						+ ': ' + (error.response?.request?.responseText ?? ''))
 				})
 				.then(() => {
 				})
@@ -387,7 +387,7 @@ export default {
 				})
 				.catch((error) => {
 					showError(t('integration_onedrive', 'Failed to start importing OneDrive storage')
-						+ ': ' + error.response?.request?.responseText)
+						+ ': ' + (error.response?.request?.responseText ?? ''))
 				})
 				.then(() => {
 				})
@@ -429,7 +429,7 @@ export default {
 				})
 				.catch((error) => {
 					showError(t('integration_onedrive', 'Failed to get calendar list')
-						+ ': ' + error.response?.request?.responseText)
+						+ ': ' + (error.response?.request?.responseText ?? ''))
 				})
 				.then(() => {
 				})
@@ -464,7 +464,7 @@ export default {
 				})
 				.catch((error) => {
 					showError(t('integration_onedrive', 'Failed to import calendar')
-						+ ': ' + error.response?.request?.responseText)
+						+ ': ' + (error.response?.request?.responseText ?? ''))
 				})
 				.then(() => {
 					this.importingCalendar[calId] = false
@@ -482,7 +482,7 @@ export default {
 				})
 				.catch((error) => {
 					showError(t('integration_onedrive', 'Failed to get number of contacts')
-						+ ': ' + error.response?.request?.responseText)
+						+ ': ' + (error.response?.request?.responseText ?? ''))
 				})
 				.then(() => {
 				})
@@ -507,7 +507,7 @@ export default {
 				})
 				.catch((error) => {
 					showError(t('integration_onedrive', 'Failed to get address book list')
-						+ ': ' + error.response?.request?.responseText)
+						+ ': ' + (error.response?.request?.responseText ?? ''))
 				})
 				.then(() => {
 					this.importingContacts = false

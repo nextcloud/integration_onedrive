@@ -139,7 +139,7 @@ export default {
 				})
 				.catch((error) => {
 					showError(t('integration_onedrive', 'Failed to save OneDrive admin options')
-						+ ': ' + error.response?.request?.responseText)
+						+ ': ' + (error.response?.request?.responseText ?? ''))
 				})
 				.then(() => {
 				})
