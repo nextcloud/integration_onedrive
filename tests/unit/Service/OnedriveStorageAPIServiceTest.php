@@ -396,6 +396,34 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 		$this->assertSame(['status' => 'downloaded', 'size' => 0.0], $result);
 	}
 
+	public static function sizesAfterADownload(): array {
+		return [
+			'all of it' => [['size' => 100], true],
+			'the end is missing' => [['size' => 60], false],
+			'nothing' => [['size' => 0], false],
+			'the file is not there' => [[], false],
+		];
+	}
+
+	#[DataProvider('sizesAfterADownload')]
+	public function testAFileThatIsNotWrittenToTheEndIsNotKept(array $stat, bool $kept): void {
+		// a full SMB or SFTP storage: the download worked, but closing the file lost its end
+		$opened = null;
+		$this->file->method('stat')->willReturnCallback(static function () use (&$opened, $stat): array {
+			return is_resource($opened) ? ['size' => 1] : $stat;
+		});
+		$this->file->method('isDeletable')->willReturn(true);
+		$this->file->expects($kept ? $this->never() : $this->once())->method('delete');
+		$this->apiService->method('fileRequest')->willReturnCallback(static function (string $url, $resource) use (&$opened): array {
+			$opened = $resource;
+			return ['success' => true, 'size' => 100];
+		});
+
+		$result = $this->getFile(['name' => 'photo.jpg', 'file' => [], '@microsoft.graph.downloadUrl' => self::STALE_URL]);
+
+		$this->assertSame($kept ? 'downloaded' : 'failed', $result['status']);
+	}
+
 	public function testExistingFileIsNotDownloadedAgain(): void {
 		$folder = $this->createMock(Folder::class);
 		$folder->method('nodeExists')->willReturn(true);

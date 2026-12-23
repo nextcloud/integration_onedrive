@@ -1386,6 +1386,13 @@ class OnedriveStorageAPIService {
 		if (is_resource($resource)) {
 			fclose($resource);
 		}
+		if (isset($res['size'])) {
+			// SMB and SFTP storages write the end of a file when it is closed, and do not say when that fails
+			$size = $file->stat()['size'] ?? 0;
+			if ((float)$size !== (float)$res['size']) {
+				return ['error' => 'only ' . $size . ' of ' . $res['size'] . ' bytes are in the file, is the storage full?'];
+			}
+		}
 		return $res;
 	}
 }

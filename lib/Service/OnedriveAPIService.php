@@ -13,6 +13,9 @@ use GuzzleHttp\Exception\ClientException;
 use GuzzleHttp\Exception\ConnectException;
 use GuzzleHttp\Exception\ServerException;
 use GuzzleHttp\HandlerStack;
+use GuzzleHttp\Psr7\FnStream;
+use GuzzleHttp\Psr7\NoSeekStream;
+use GuzzleHttp\Psr7\Utils;
 use Microsoft\Kiota\Http\Middleware\KiotaMiddleware;
 use Microsoft\Kiota\Http\Middleware\RetryHandler;
 use OCA\Onedrive\AppInfo\Application;
@@ -24,6 +27,7 @@ use OCP\IConfig;
 use OCP\IL10N;
 use OCP\Notification\IManager as INotificationManager;
 use OCP\Security\ICrypto;
+use Psr\Http\Message\ResponseInterface;
 use Psr\Log\LoggerInterface;
 use Throwable;
 
@@ -85,15 +89,35 @@ class OnedriveAPIService {
 	}
 
 	/**
+	 * Download a file. $resource is closed afterwards.
+	 *
 	 * @param string $url
 	 * @param resource $resource
 	 * @param ?callable $onProgress called again and again while the download is going on
-	 * @return array
+	 * @return array{success: true, size: int}|array{error: string} size is the number of bytes given to the file
 	 */
 	public function fileRequest(string $url, $resource, ?callable $onProgress = null): array {
 		try {
+			$isContent = false;
+			$size = 0;
+			// Guzzle rewinds a sink after the download, which breaks a file on an encrypted or an SFTP storage.
+			$file = new NoSeekStream(Utils::streamFor($resource));
 			$options = [
-				'sink' => $resource,
+				// The body of every answer goes to the sink, also the one of a "busy" answer before the request is sent
+				// again, see getKiotaHandlerStack(). Only the body of a good answer belongs in the file.
+				'sink' => FnStream::decorate($file, [
+					'write' => static function (string $data) use ($file, &$isContent, &$size): int {
+						if (!$isContent) {
+							return strlen($data);
+						}
+						$written = $file->write($data);
+						$size += $written;
+						return $written;
+					},
+				]),
+				'on_headers' => static function (ResponseInterface $response) use (&$isContent): void {
+					$isContent = intdiv($response->getStatusCode(), 100) === 2;
+				},
 				// No total transfer timeout, a big file may legitimately take a long time.
 				'timeout' => 0,
 				// A download URL that expired while the import was running can be accepted
@@ -112,13 +136,12 @@ class OnedriveAPIService {
 				$options['progress'] = $onProgress;
 			}
 
-			$response = $this->client->get($url, $options);
-			$respCode = $response->getStatusCode();
+			$this->client->get($url, $options);
 
-			if ($respCode >= 400) {
+			if (!$isContent) {
 				return ['error' => $this->l10n->t('Bad credentials')];
 			}
-			return ['success' => true];
+			return ['success' => true, 'size' => $size];
 		} catch (ServerException|ClientException $e) {
 			$error = $this->withoutUrls($e->getMessage());
 			$this->logger->warning('OneDrive API error : ' . $error, ['app' => Application::APP_ID]);
