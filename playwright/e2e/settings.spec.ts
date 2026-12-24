@@ -89,4 +89,13 @@ test.describe('Personal settings', () => {
 	test('save the navigation link setting', async ({ page }) => {
 		await expectSwitchToBeSaved(page, 'Enable navigation link', '/apps/integration_onedrive/config')
 	})
+
+	test('say that the navigation link setting was not saved without a connection', async ({ page }) => {
+		await page.route('**/apps/integration_onedrive/config', (route) => route.abort())
+		await page.locator('#onedrive_prefs').getByText('Enable navigation link', { exact: true }).click()
+
+		const message = page.locator('.toastify')
+		await expect(message).toContainText('Failed to save OneDrive options')
+		await expect(message).not.toContainText('undefined')
+	})
 })
