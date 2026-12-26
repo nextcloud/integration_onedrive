@@ -72,7 +72,7 @@ jobs:
           npm run build --if-present
 
       - name: Set up php ${{ needs.matrix.outputs.php-min }}
-        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # v2.40.0
+        uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # v2.41.0
         with:
           php-version: ${{ needs.matrix.outputs.php-min }}
           coverage: none
