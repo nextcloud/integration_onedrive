@@ -25,6 +25,49 @@ namespace OC {
 }
 
 
+namespace Symfony\Component\Console\Command {
+	class Command {
+		public function __construct(?string $name = null) {}
+		protected function configure(): void {}
+		protected function execute(\Symfony\Component\Console\Input\InputInterface $input, \Symfony\Component\Console\Output\OutputInterface $output): int {}
+		public function setName(string $name): static {}
+		public function setDescription(string $description): static {}
+		public function addArgument(string $name, ?int $mode = null, string $description = '', mixed $default = null): static {}
+		public function addOption(string $name, string|array|null $shortcut = null, ?int $mode = null, string $description = '', mixed $default = null): static {}
+		public function getHelper(string $name): mixed {}
+	}
+}
+
+namespace Symfony\Component\Console\Input {
+	interface InputInterface {
+		public function getArgument(string $name): mixed;
+		public function getOption(string $name): mixed;
+		public function isInteractive(): bool;
+	}
+
+	class InputArgument {
+		public const REQUIRED = 1;
+		public const OPTIONAL = 2;
+	}
+
+	class InputOption {
+		public const VALUE_NONE = 1;
+	}
+}
+
+namespace Symfony\Component\Console\Output {
+	interface OutputInterface {
+		public function writeln(string|iterable $messages, int $options = 0): void;
+	}
+}
+
+namespace Symfony\Component\Console\Question {
+	class Question {
+		public function __construct(string $question, string|bool|int|float|null $default = null) {}
+		public function setHidden(bool $hidden): static {}
+	}
+}
+
 namespace OC\Files\Cache {
     class CacheQueryBuilder extends \OCP\DB\QueryBuilder\IQueryBuilder {
         public function __construct(\OCP\IDBCOnnection $db, \OC\SystemConfig $config, \Psr\Log\LoggerInterface $logger);
