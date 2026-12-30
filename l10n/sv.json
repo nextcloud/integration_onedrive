@@ -46,7 +46,7 @@
     "Failed to save OneDrive OAuth state" : "Det gick inte att spara OAuth-tillståndet för OneDrive",
     "Failed to get OneDrive storage information" : "Det gick inte att hämta information om OneDrive-lagringen",
     "Starting importing files in {targetPath} directory" : "Importen av filer till katalogen {targetPath} startar",
-    "Failed to start importing OneDrive storage" : "Det gick inte att starta importen av OneDrive-lagringen",
+    "Failed to start importing OneDrive storage" : "Det gick inte att starta importen från OneDrive-lagringen",
     "Failed to get calendar list" : "Det gick inte att hämta kalenderlistan",
     "_{number} event successfully imported in {name}_::_{number} events successfully imported in {name}_" : ["{number} händelse importerades till {name}","{number} händelser importerades till {name}"],
     "Failed to import calendar" : "Det gick inte att importera kalendern",
