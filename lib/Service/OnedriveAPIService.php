@@ -191,6 +191,18 @@ class OnedriveAPIService {
 	}
 
 	/**
+	 * Microsoft Graph answers with one page of a list and a link to the next page. Depending on the list, this link has
+	 * the number of entries to skip or a token.
+	 *
+	 * @param array $result the answer with the current page
+	 * @return ?array the query parameters for the next page, null after the last page
+	 */
+	public static function getNextPageParams(array $result): ?array {
+		parse_str((string)parse_url($result['@odata.nextLink'] ?? '', PHP_URL_QUERY), $params);
+		return $params === [] ? null : $params;
+	}
+
+	/**
 	 * Make the HTTP request
 	 * @param string $userId
 	 * @param string $endPoint The path to reach in api.onedrive.com

@@ -1,8 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<files psalm-version="7.32.0@0546e888bebe791d075030b5802c9ccc8db314ba">
+<files psalm-version="7.48.2@615521ee8bc62e4663d9fb6b3ef5daea28365be6">
   <file src="lib/Service/OnedriveCalendarAPIService.php">
     <InvalidArrayOffset>
-      <code><![CDATA[$result['@odata.nextLink']]]></code>
       <code><![CDATA[$result['value']]]></code>
       <code><![CDATA[$result['value']]]></code>
       <code><![CDATA[$result['value']]]></code>
@@ -10,27 +9,11 @@
     <InvalidReturnStatement>
       <code><![CDATA[$result]]></code>
     </InvalidReturnStatement>
-    <RedundantCondition>
-      <code><![CDATA[$result['@odata.nextLink']]]></code>
-    </RedundantCondition>
   </file>
   <file src="lib/Service/OnedriveContactAPIService.php">
     <InvalidArrayOffset>
-      <code><![CDATA[$result['@odata.nextLink']]]></code>
-      <code><![CDATA[$result['@odata.nextLink']]]></code>
-      <code><![CDATA[$result['@odata.nextLink']]]></code>
-      <code><![CDATA[$result['@odata.nextLink']]]></code>
-      <code><![CDATA[$result['value']]]></code>
-      <code><![CDATA[$result['value']]]></code>
-      <code><![CDATA[$result['value']]]></code>
       <code><![CDATA[$result['value']]]></code>
     </InvalidArrayOffset>
-    <RedundantCondition>
-      <code><![CDATA[$result['@odata.nextLink']]]></code>
-      <code><![CDATA[$result['@odata.nextLink']]]></code>
-      <code><![CDATA[$result['@odata.nextLink']]]></code>
-      <code><![CDATA[$result['@odata.nextLink']]]></code>
-    </RedundantCondition>
   </file>
   <file src="lib/Service/OnedriveStorageAPIService.php">
     <InvalidArrayOffset>
