@@ -9,7 +9,7 @@
     "Could not download: %1$s, and %2$s more" : "ไม่สามารถดาวน์โหลด: %1$s และอีก %2$s รายการ",
     "Could not download: %s" : "ไม่สามารถดาวน์โหลด: %s",
     "The import of your OneDrive files stopped before it was finished, check the server logs for details." : "การนำเข้าไฟล์ OneDrive ของคุณหยุดก่อนเสร็จสิ้น ดูรายละเอียดในบันทึกระบบของเซิร์ฟเวอร์",
-    "Bad credentials" : "ข้อมูลรับรองไม่ถูกต้อง",
+    "Bad credentials" : "ข้อมูลประจำตัวไม่ถูกต้อง",
     "Bad HTTP method" : "เมธอด HTTP ไม่ถูกต้อง",
     "OAuth access token refused" : "โทเค็นการเข้าถึง OAuth ถูกปฏิเสธ",
     "Microsoft Calendar import" : "การนำเข้าปฏิทิน Microsoft",
