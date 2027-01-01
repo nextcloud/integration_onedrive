@@ -33,6 +33,7 @@
 				<referencedClass name="GuzzleHttp\Exception\ServerException" />
 				<referencedClass name="GuzzleHttp\Exception\ClientException" />
 				<referencedClass name="GuzzleHttp\Exception\ConnectException" />
+				<referencedClass name="GuzzleHttp\Exception\RequestException" />
 				<referencedClass name="GuzzleHttp\HandlerStack" />
 				<referencedClass name="GuzzleHttp\Psr7\FnStream" />
 				<referencedClass name="GuzzleHttp\Psr7\NoSeekStream" />

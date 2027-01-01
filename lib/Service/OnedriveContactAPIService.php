@@ -9,6 +9,8 @@ namespace OCA\Onedrive\Service;
 
 use DateTime;
 use Exception;
+use GuzzleHttp\Exception\ConnectException;
+use GuzzleHttp\Exception\RequestException;
 use OCA\DAV\CardDAV\CardDavBackend;
 use OCA\Onedrive\AppInfo\Application;
 use OCA\Onedrive\AuditLog\AuditLogger;
@@ -212,7 +214,13 @@ class OnedriveContactAPIService {
 		}
 
 		foreach ($folderContacts as $c) {
-			$res = $this->importContact($userId, $c, $key);
+			try {
+				$res = $this->importContact($userId, $c, $key);
+			} catch (ConnectException|RequestException $e) {
+				// the photo did not arrive: saved without it, the contact would not get it with the next import
+				$this->logger->warning('OneDrive API connection error : ' . $e->getMessage(), ['app' => Application::APP_ID]);
+				$res = self::IMPORT_RESULT['FAILED'];
+			}
 			if ($res === self::IMPORT_RESULT['CREATED']) {
 				$nbAdded++;
 			} elseif ($res === self::IMPORT_RESULT['UPDATED']) {
