@@ -8,6 +8,7 @@
 namespace OCA\Onedrive\Tests;
 
 use GuzzleHttp\Client;
+use GuzzleHttp\Exception\ClientException;
 use GuzzleHttp\Exception\ConnectException;
 use GuzzleHttp\Exception\RequestException;
 use GuzzleHttp\Promise\Create;
@@ -100,6 +101,26 @@ class OnedriveAPIServiceTest extends TestCase {
 		});
 
 		$this->assertNull($this->apiService->getDownloadUrl('user1', 'item1'));
+	}
+
+	public static function provideRefusedRequests(): array {
+		return [
+			'contact without a photo' => ['me/contacts/contact1/photo/$value', 404, 'debug'],
+			'photo that cannot be read' => ['me/contacts/contact1/photo/$value', 403, 'warning'],
+			'folder that does not exist' => ['me/drive/items/photo', 404, 'warning'],
+		];
+	}
+
+	#[DataProvider('provideRefusedRequests')]
+	public function testOnlyAMissingPhotoIsNotLoggedAsAWarning(string $endPoint, int $status, string $level): void {
+		$this->client->method('get')->willReturnCallback(static function (string $url) use ($status): void {
+			throw new ClientException('refused', new Request('GET', $url), new Response($status, [], 'the answer'));
+		});
+		foreach (['debug', 'warning'] as $method) {
+			$this->logger->expects($method === $level ? $this->once() : $this->never())->method($method)->with('OneDrive API error : the answer');
+		}
+
+		$this->assertSame(['error' => 'the answer'], $this->apiService->request('user1', $endPoint, [], 'GET', false));
 	}
 
 	public function testFileRequestKeepsUrlsOutOfErrorsAndLogs(): void {

@@ -16,8 +16,9 @@ use OCA\Onedrive\Service\OnedriveAPIService;
 use OCA\Onedrive\Service\OnedriveCalendarAPIService;
 use OCA\Onedrive\Service\OnedriveColorService;
 use OCA\Onedrive\Service\OnedriveContactAPIService;
-use OCP\Contacts\IManager as IContactManager;
 use OCP\IL10N;
+use OCP\Lock\ILockingProvider;
+use OCP\Lock\LockedException;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\LoggerInterface;
 
@@ -39,14 +40,43 @@ class ImportPagesTest extends TestCase {
 	/** @var list<string> */
 	private array $stored = [];
 
+	/** Microsoft Graph refuses to give the contacts together with their folders */
+	private bool $expandRefused = false;
+
+	/** Microsoft Graph ignores the number of contacts to give together with a folder */
+	private bool $expandTopIgnored = false;
+
+	/** @var array<string, int> the ids of the address books in the database, by URI */
+	private array $addressBooks = [];
+
+	/** the other import creates this address book right before this one does */
+	private string $addressBookOfOtherImport = '';
+
+	/** the other import saves this contact at the moment */
+	private string $lockedContact = '';
+
+	/** this contact cannot be saved */
+	private string $refusedContact = '';
+
+	/** @var list<string> what the import does with each contact */
+	private array $steps = [];
+
+	/** @var array<string, int> the address book each contact was saved in */
+	private array $addressBookOf = [];
+
+	/** @var array<string, int> the contacts of other imports: how often the app has to look for one until it is there */
+	private array $existingContacts = [];
+
 	private int $auditEntries = 0;
 
 	/**
 	 * Answers like Microsoft Graph did for a personal account in December 2026: 10 entries for a request without $top,
-	 * 1000 at most, and a link with an encoded $skip when the page is full, even when nothing comes after it.
+	 * 1000 at most, and a link with an encoded $skip when the page is full, even when nothing comes after it. The contacts
+	 * given together with their folders have the same limits, but no link.
 	 */
 	private function answer(string $endPoint, array $params): array {
 		if (str_ends_with($endPoint, '/photo/$value')) {
+			$this->steps[] = 'photo of ' . explode('/', $endPoint)[2];
 			return self::ERROR;
 		}
 		$this->requests[] = $endPoint;
@@ -57,6 +87,16 @@ class ImportPagesTest extends TestCase {
 			return self::ERROR;
 		}
 		$page = array_slice($this->lists[$endPoint] ?? [], $skip, $top);
+		if (isset($params['$expand'])) {
+			$this->assertSame('me/contactFolders', $endPoint);
+			$this->assertSame(1, preg_match('/^contacts\(\$select=displayName;\$top=(\d+)\)$/', $params['$expand'], $matches));
+			if ($this->expandRefused) {
+				return self::ERROR;
+			}
+			$page = array_map(fn (array $folder): array => $folder + [
+				'contacts' => array_slice($this->lists[$endPoint . '/' . rawurlencode($folder['id']) . '/contacts'] ?? [], 0, $this->expandTopIgnored ? 10 : min((int)$matches[1], 1000)),
+			], $page);
+		}
 		$answer = ['value' => $page];
 		if (count($page) === $top) {
 			$answer['@odata.nextLink'] = 'https://graph.microsoft.com/v1.0/' . $endPoint . '?' . http_build_query(['$skip' => $skip + $top] + $params + ['$top' => $top]);
@@ -101,20 +141,53 @@ class ImportPagesTest extends TestCase {
 
 	private function contactService(): OnedriveContactAPIService {
 		$cardDavBackend = $this->createMock(CardDavBackend::class);
-		$cardDavBackend->method('createAddressBook')->willReturnCallback(static fn (string $principal, string $uri): int => crc32($uri));
+		$cardDavBackend->method('getAddressBooksByUri')->willReturnCallback(function (string $principal, string $uri): ?array {
+			$this->assertSame('principals/users/alice', $principal);
+			return isset($this->addressBooks[$uri]) ? ['id' => $this->addressBooks[$uri], 'uri' => $uri] : null;
+		});
+		$cardDavBackend->method('createAddressBook')->willReturnCallback(function (string $principal, string $uri): int {
+			$this->assertSame('principals/users/alice', $principal);
+			if ($uri === $this->addressBookOfOtherImport) {
+				$this->addressBooks[$uri] = 50;
+			}
+			if (isset($this->addressBooks[$uri]) || $uri === 'Refused (Microsoft calendar)') {
+				throw new \RuntimeException('Duplicate entry');
+			}
+			return $this->addressBooks[$uri] = max([0, ...array_values($this->addressBooks)]) + 1;
+		});
 		$cardDavBackend->method('createCard')->willReturnCallback(function (int $addressBookId, string $uri): string {
+			$this->steps[] = "save $uri in $addressBookId";
+			if ($uri === $this->refusedContact) {
+				throw new \RuntimeException('The contact is refused');
+			}
 			$this->stored[] = $uri;
+			$this->addressBookOf[$uri] = $addressBookId;
 			return '"etag"';
 		});
-		$contactsManager = $this->createMock(IContactManager::class);
-		$contactsManager->method('getUserAddressBooks')->willReturn([]);
+		$cardDavBackend->method('getCard')->willReturnCallback(function (int $addressBookId, string $uri): array|false {
+			$this->steps[] = "look for $uri in $addressBookId";
+			return isset($this->existingContacts[$uri]) && --$this->existingContacts[$uri] <= 0 ? ['lastmodified' => time()] : false;
+		});
+		$lockingProvider = $this->createMock(ILockingProvider::class);
+		$lockingProvider->method('acquireLock')->willReturnCallback(function (string $path, int $type): void {
+			$this->assertLessThanOrEqual(64, strlen($path), 'the column of the database is not longer');
+			$this->assertSame(ILockingProvider::LOCK_EXCLUSIVE, $type);
+			if ($this->lockedContact !== '' && $path === 'integration_onedrive/' . md5('1/' . $this->lockedContact)) {
+				throw new LockedException($path);
+			}
+			$this->steps[] = 'lock';
+		});
+		$lockingProvider->method('releaseLock')->willReturnCallback(function (string $path, int $type): void {
+			$this->assertSame(ILockingProvider::LOCK_EXCLUSIVE, $type);
+			$this->steps[] = 'unlock';
+		});
 		return new OnedriveContactAPIService(
 			'integration_onedrive',
 			$this->createMock(LoggerInterface::class),
-			$contactsManager,
 			$cardDavBackend,
 			$this->apiService(),
 			$this->auditLogger(),
+			$lockingProvider,
 		);
 	}
 
@@ -192,6 +265,7 @@ class ImportPagesTest extends TestCase {
 		return [
 			'none' => [0, 0],
 			'a few' => [3, 3],
+			'as many as Graph gives together with a folder' => [10, 10],
 			'more than Graph gives together with a folder' => [11, 25],
 			'a full page' => [1000, 1000],
 			'more than a page' => [1001, 2005],
@@ -211,6 +285,17 @@ class ImportPagesTest extends TestCase {
 		$service = $this->contactService();
 
 		$this->assertSame(['nbContacts' => $topFolder + $folder + 2], $service->getContactNumber('alice'));
+		if ($folder !== 10 && $folder < 1000) {
+			$this->assertSame([], preg_grep('/contactFolders\//', $this->requests), 'the folders are counted one by one');
+		}
+
+		$this->requests = [];
+		$this->expandTopIgnored = true;
+		$this->assertSame(['nbContacts' => $topFolder + $folder + 2], $service->getContactNumber('alice'));
+
+		$this->requests = [];
+		$this->expandRefused = true;
+		$this->assertSame(['nbContacts' => $topFolder + $folder + 2], $service->getContactNumber('alice'));
 
 		$this->requests = [];
 		$this->assertSame(
@@ -226,7 +311,7 @@ class ImportPagesTest extends TestCase {
 			'contacts' => ['me/contacts', 0, 0],
 			'second page of the contacts' => ['me/contacts', 1000, 0],
 			'folders' => ['me/contactFolders', 0, 1001],
-			'contacts of a folder' => ['me/contactFolders/id-1/contacts', 0, 1001],
+			'contacts of a folder' => ['me/contactFolders/id-1/contacts', 1000, 1001],
 		];
 	}
 
@@ -237,7 +322,7 @@ class ImportPagesTest extends TestCase {
 		$this->lists = [
 			'me/contacts' => self::entries('top', 1001),
 			'me/contactFolders' => [['id' => 'id-1', 'displayName' => 'Friends']],
-			'me/contactFolders/id-1/contacts' => self::entries('friend', 2),
+			'me/contactFolders/id-1/contacts' => self::entries('friend', 1001),
 		];
 		$this->brokenFrom[$endPoint] = $brokenFrom;
 		$service = $this->contactService();
@@ -246,6 +331,78 @@ class ImportPagesTest extends TestCase {
 		$this->assertSame(self::ERROR, $service->importContacts('alice'));
 		$this->assertCount($stored, $this->stored);
 		$this->assertSame(0, $this->auditEntries);
+	}
+
+	public function testAnAddressBookIsFoundByItsUri(): void {
+		$this->lists = [
+			'me/contacts' => self::entries('top', 2),
+			'me/contactFolders' => [['id' => 'id-1', 'displayName' => 'Outlook contacts'], ['id' => 'id-2', 'displayName' => 'Friends'], ['id' => 'id-3', 'displayName' => 'Family']],
+			'me/contactFolders/id-1/contacts' => self::entries('own', 2),
+			'me/contactFolders/id-2/contacts' => self::entries('friend', 2),
+			'me/contactFolders/id-3/contacts' => self::entries('family', 1),
+		];
+		$this->addressBooks = ['Friends (Microsoft calendar)' => 20];
+		$this->existingContacts = ['friend1' => 1];
+
+		$result = $this->contactService()->importContacts('alice');
+
+		$this->assertSame(['nbAdded' => 6, 'nbUpdated' => 0, 'nbSkipped' => 1, 'nbFailed' => 0], $result);
+		$this->assertSame(['top1' => 21, 'top2' => 21, 'own1' => 21, 'own2' => 21, 'friend2' => 20, 'family1' => 22], $this->addressBookOf);
+		$this->assertSame(['Friends (Microsoft calendar)' => 20, 'Outlook contacts (Microsoft calendar)' => 21, 'Family (Microsoft calendar)' => 22], $this->addressBooks);
+	}
+
+	/**
+	 * The button can be used again after the page was loaded again, while the first import goes on.
+	 */
+	public function testAContactOfAnotherImportIsNotSavedTwice(): void {
+		$this->lists = ['me/contacts' => self::entries('top', 3)];
+		// top2 is saved by the other import while this one requests its photo
+		$this->existingContacts = ['top1' => 1, 'top2' => 2];
+
+		$result = $this->contactService()->importContacts('alice');
+
+		$this->assertSame(['nbAdded' => 1, 'nbUpdated' => 0, 'nbSkipped' => 2, 'nbFailed' => 0], $result);
+		$this->assertSame(['top3'], $this->stored);
+		$this->assertSame([
+			'look for top1 in 1',
+			'look for top2 in 1', 'photo of top2', 'lock', 'look for top2 in 1', 'unlock',
+			'look for top3 in 1', 'photo of top3', 'lock', 'look for top3 in 1', 'save top3 in 1', 'unlock',
+		], $this->steps);
+	}
+
+	public function testAContactThatAnotherImportSavesAtTheMomentIsSkipped(): void {
+		$this->lists = ['me/contacts' => self::entries('top', 2)];
+		$this->lockedContact = 'top1';
+
+		$result = $this->contactService()->importContacts('alice');
+
+		$this->assertSame(['nbAdded' => 1, 'nbUpdated' => 0, 'nbSkipped' => 1, 'nbFailed' => 0], $result);
+		$this->assertSame(['look for top1 in 1', 'photo of top1', 'look for top2 in 1', 'photo of top2', 'lock', 'look for top2 in 1', 'save top2 in 1', 'unlock'], $this->steps);
+	}
+
+	public function testTheLockIsReleasedWhenAContactCannotBeSaved(): void {
+		$this->lists = ['me/contacts' => self::entries('top', 1)];
+		$this->refusedContact = 'top1';
+
+		$result = $this->contactService()->importContacts('alice');
+
+		$this->assertSame(['nbAdded' => 0, 'nbUpdated' => 0, 'nbSkipped' => 0, 'nbFailed' => 1], $result);
+		$this->assertSame(['look for top1 in 1', 'photo of top1', 'lock', 'look for top1 in 1', 'save top1 in 1', 'unlock'], $this->steps);
+	}
+
+	public function testAnAddressBookThatAnotherImportJustCreatedIsUsed(): void {
+		$this->lists = ['me/contacts' => self::entries('top', 1)];
+		$this->addressBookOfOtherImport = 'Outlook contacts (Microsoft calendar)';
+
+		$this->assertSame(1, $this->contactService()->importContacts('alice')['nbAdded'] ?? null);
+		$this->assertSame(['top1' => 50], $this->addressBookOf);
+	}
+
+	public function testAnAddressBookThatCannotBeCreatedIsAnError(): void {
+		$this->lists = ['me/contactFolders' => [['id' => 'id-1', 'displayName' => 'Refused']]];
+
+		$this->expectExceptionMessage('Duplicate entry');
+		$this->contactService()->importContacts('alice');
 	}
 
 	public static function provideNextLinks(): array {
