@@ -90,6 +90,41 @@ test.describe('Personal settings', () => {
 		await expectSwitchToBeSaved(page, 'Enable navigation link', '/apps/integration_onedrive/config')
 	})
 
+	test('send the same new state to Nextcloud and to Microsoft with each sign-in', async ({ page }) => {
+		// the button is shown when an admin configured the OAuth app. loadState() of @nextcloud/initial-state looks here
+		// first, so the test does not depend on how the server puts the values into the page
+		await page.addInitScript(() => {
+			Object.assign(window, {
+				_nc_initial_state: new Map([['#initial-state-integration_onedrive-user-config', {
+					token: '',
+					client_id: 'the-client',
+					client_secret: true,
+					use_popup: false,
+					navigation_enabled: false,
+					user_name: '',
+					free_space: 1000000,
+					user_quota: 'none',
+					onedrive_output_dir: '/OneDrive import',
+				}]]),
+			})
+		})
+		await page.route('https://login.live.com/**', (route) => route.fulfill({ body: 'Microsoft' }))
+
+		const states: (string | null)[] = []
+		for (let signIn = 0; signIn < 2; signIn++) {
+			await page.goto('settings/user/migration')
+			const saved = page.waitForRequest((request) => request.method() === 'PUT' && request.url().includes('/apps/integration_onedrive/config'))
+			await page.locator('#onedrive_prefs').getByRole('button', { name: 'Connect to OneDrive' }).click()
+			await page.waitForURL('https://login.live.com/**')
+			const state = new URL(page.url()).searchParams.get('state')
+			expect((await saved).postDataJSON().values.oauth_state).toBe(state)
+			states.push(state)
+		}
+		expect(states[0]).toMatch(/^[0-9a-f]{32}$/)
+		expect(states[1]).toMatch(/^[0-9a-f]{32}$/)
+		expect(states[1]).not.toBe(states[0])
+	})
+
 	test('say that the navigation link setting was not saved without a connection', async ({ page }) => {
 		await page.route('**/apps/integration_onedrive/config', (route) => route.abort())
 		await page.locator('#onedrive_prefs').getByText('Enable navigation link', { exact: true }).click()
