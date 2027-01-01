@@ -26,6 +26,8 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 - Stop showing "undefined" at the end of an error message in the settings when there is no connection
 - Import all the events of a calendar; the import of a calendar with 10 events or more hung after the first 10
 - Show all the calendars in the settings, not only the first 10
+- Bring a deleted calendar back from the trash bin when it is imported again; the import was successful, but the calendar stayed in the trash bin
+- Write no warning to the log for each event that was imported before
 - Import all the contacts of a contact folder, not only the first 10
 - Import and count 1000 contacts or more; the import failed and the settings page started requests without an end
 - Import the contacts into an address book that was renamed after an earlier import, and a contact folder called "Outlook contacts"; the import failed

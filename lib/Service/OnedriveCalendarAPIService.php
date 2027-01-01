@@ -17,7 +17,6 @@ use OCA\Onedrive\AuditLog\AuditLogger;
 use OCA\Onedrive\AuditLog\Operation;
 use OCP\IL10N;
 use Psr\Log\LoggerInterface;
-use Sabre\DAV\Exception\BadRequest;
 use Throwable;
 
 class OnedriveCalendarAPIService {
@@ -71,9 +70,14 @@ class OnedriveCalendarAPIService {
 	 */
 	private function calendarExists(string $userId, string $uri): ?int {
 		$res = $this->caldavBackend->getCalendarByUri('principals/users/' . $userId, $uri);
-		return is_null($res)
-			? null
-			: $res['id'];
+		if (is_null($res)) {
+			return null;
+		}
+		if (isset($res['{http://nextcloud.com/ns}deleted-at'])) {
+			// the user deleted the calendar, without this it stays in the trash bin
+			$this->caldavBackend->restoreCalendar((int)$res['id']);
+		}
+		return $res['id'];
 	}
 
 	private function getCategories(string $userId): array {
@@ -305,14 +309,13 @@ class OnedriveCalendarAPIService {
 			try {
 				$this->caldavBackend->createCalendarObject($ncCalId, $objectUri, $calData);
 				$nbAdded++;
-			} catch (BadRequest $ex) {
+			} catch (Exception|Throwable $ex) {
+				// the class of this exception is not the same in all the versions of Nextcloud
 				if (strpos($ex->getMessage(), 'uid already exists') !== false) {
 					$this->logger->info('Skip existing event "' . ($e['subject'] ?? 'no title') . '"', ['app' => Application::APP_ID]);
 				} else {
 					$this->logger->warning('Error when creating calendar event "' . ($e['subject'] ?? 'no title') . '" ' . $ex->getMessage(), ['app' => Application::APP_ID]);
 				}
-			} catch (Exception|Throwable $ex) {
-				$this->logger->warning('Error when creating calendar event "' . ($e['subject'] ?? 'no title') . '" ' . $ex->getMessage(), ['app' => Application::APP_ID]);
 			}
 		}
 
