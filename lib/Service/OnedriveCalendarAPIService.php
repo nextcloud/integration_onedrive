@@ -51,11 +51,17 @@ class OnedriveCalendarAPIService {
 	 * @return array{error?: string}
 	 */
 	public function getCalendarList(string $userId): array {
-		$result = $this->onedriveApiService->request($userId, 'me/calendars');
-		if (isset($result['error']) || !isset($result['value'])) {
-			return $result;
-		}
-		return $result['value'];
+		$calendars = [];
+		$params = ['$top' => 100];
+		do {
+			$result = $this->onedriveApiService->request($userId, 'me/calendars', $params);
+			if (isset($result['error']) || !isset($result['value'])) {
+				return $result;
+			}
+			$calendars = array_merge($calendars, $result['value']);
+			$params = OnedriveAPIService::getNextPageParams($result);
+		} while ($params !== null);
+		return $calendars;
 	}
 
 	/**
@@ -331,7 +337,7 @@ class OnedriveCalendarAPIService {
 	 * @return Generator<int, mixed, mixed,  array{body?: resource|string, error?: string, headers?: array<array-key, mixed>}>
 	 */
 	private function getCalendarEvents(string $userId, string $calId): Generator {
-		$params = [];
+		$params = ['$top' => 100];
 		do {
 			$result = $this->onedriveApiService->request($userId, 'me/calendars/' . $calId . '/events', $params);
 			if (isset($result['error']) || !isset($result['value'])) {
@@ -340,12 +346,8 @@ class OnedriveCalendarAPIService {
 			foreach ($result['value'] as $event) {
 				yield $event;
 			}
-			if (isset($result['@odata.nextLink'])
-				&& $result['@odata.nextLink']
-				&& preg_match('/\$skiptoken=/i', $result['@odata.nextLink'])) {
-				$params['$skiptoken'] = preg_replace('/.*\$skiptoken=/', '', $result['@odata.nextLink']);
-			}
-		} while (isset($result['@odata.nextLink']) && $result['@odata.nextLink']);
+			$params = OnedriveAPIService::getNextPageParams($result);
+		} while ($params !== null);
 		return [];
 	}
 }

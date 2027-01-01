@@ -24,6 +24,10 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 - Import files into SFTP external storage, and into SMB external storage without the smbclient PHP extension; SMB still needs the extension when server-side encryption is enabled
 - Files that an earlier import broke with one of these bugs stay as they are, delete them and import again
 - Stop showing "undefined" at the end of an error message in the settings when there is no connection
+- Import all the events of a calendar; the import of a calendar with 10 events or more hung after the first 10
+- Show all the calendars in the settings, not only the first 10
+- Import all the contacts of a contact folder, not only the first 10
+- Import and count 1000 contacts or more; the import failed and the settings page started requests without an end
 
 ## 3.7.0 - 2026-12-09
 

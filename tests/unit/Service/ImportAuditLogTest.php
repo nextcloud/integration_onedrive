@@ -93,8 +93,8 @@ class ImportAuditLogTest extends TestCase {
 
 	public function testContactsImportWritesOneEntryWithEveryAddressBook(): void {
 		$this->responses['me/contactFolders'] = ['value' => [
-			['displayName' => 'Friends', 'contacts' => []],
-			['displayName' => 'Outlook contacts', 'contacts' => []],
+			['id' => 'folder-1', 'displayName' => 'Friends'],
+			['id' => 'folder-2', 'displayName' => 'Outlook contacts'],
 		]];
 
 		$this->importContacts();

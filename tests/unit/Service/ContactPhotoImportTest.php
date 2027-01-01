@@ -30,8 +30,9 @@ class ContactPhotoImportTest extends TestCase {
 			function (string $userId, string $endPoint, array $params = [], string $method = 'GET', bool $jsonResponse = true) use (&$requestedEndPoints): array {
 				$requestedEndPoints[$endPoint] = $jsonResponse;
 				return match ($endPoint) {
-					'me/contactFolders' => ['value' => [
-						['displayName' => 'Friends', 'contacts' => [['id' => 'contact/1', 'displayName' => 'Jane', 'homeAddress' => [], 'businessAddress' => [], 'otherAddress' => []]]],
+					'me/contactFolders' => ['value' => [['id' => 'folder-1', 'displayName' => 'Friends']]],
+					'me/contactFolders/folder-1/contacts' => ['value' => [
+						['id' => 'contact/1', 'displayName' => 'Jane', 'homeAddress' => [], 'businessAddress' => [], 'otherAddress' => []],
 					]],
 					'me/contacts/contact/1/photo/$value' => ['body' => 'png-bytes', 'headers' => ['Content-Type' => ['image/png']]],
 					default => ['value' => []],

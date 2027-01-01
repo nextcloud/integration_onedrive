@@ -72,74 +72,59 @@ class OnedriveContactAPIService {
 	 * @return array
 	 */
 	public function getContactNumber(string $userId): array {
-		// first get nb contacts on top level
-		$nbContacts = 0;
-		$endPoint = 'me/contacts';
-		$params = [
-			'$select' => 'displayName',
-			'$top' => 1000,
-		];
-		do {
-			$result = $this->onedriveApiService->request($userId, $endPoint, $params);
-			if (isset($result['error']) || !isset($result['value']) || !is_array($result['value'])) {
-				return $result;
-			}
-			$nbContacts += count($result['value']);
-			if (isset($result['@odata.nextLink'])
-				&& $result['@odata.nextLink']
-				&& preg_match('/\$skip=\d+/i', $result['@odata.nextLink'])) {
-				$params['$skip'] = preg_replace('/.*\$skip=/', '', $result['@odata.nextLink']);
-			}
-		} while (isset($result['@odata.nextLink']) && $result['@odata.nextLink']);
+		$select = ['$select' => 'displayName'];
+		$contacts = $this->getAllPages($userId, 'me/contacts', $select);
+		if (isset($contacts['error'])) {
+			return $contacts;
+		}
+		$nbContacts = count($contacts);
 
-		// then get all the rest in one request
-		$params = [
-			'$expand' => 'contacts($select=displayName)',
-			'$top' => 100,
-		];
-		do {
-			$result = $this->onedriveApiService->request($userId, 'me/contactFolders', $params);
-			if (isset($result['error']) || !isset($result['value']) || !is_array($result['value'])) {
-				return $result;
+		$folders = $this->getAllPages($userId, 'me/contactFolders', $select);
+		if (isset($folders['error'])) {
+			return $folders;
+		}
+		foreach ($folders as $folder) {
+			$contacts = $this->getFolderContacts($userId, $folder['id'], $select);
+			if (isset($contacts['error'])) {
+				return $contacts;
 			}
-			foreach ($result['value'] as $folder) {
-				if (isset($folder['contacts']) && is_array($folder['contacts'])) {
-					$nbContacts += count($folder['contacts']);
-				}
-			}
-			if (isset($result['@odata.nextLink'])
-				&& $result['@odata.nextLink']
-				&& preg_match('/\$skip=\d+/i', $result['@odata.nextLink'])) {
-				$params['$skip'] = preg_replace('/.*\$skip=/', '', $result['@odata.nextLink']);
-			}
-		} while (isset($result['@odata.nextLink']) && $result['@odata.nextLink']);
+			$nbContacts += count($contacts);
+		}
 
 		return ['nbContacts' => $nbContacts];
 	}
 
 	/**
+	 * The contacts are not read together with their folders: Microsoft Graph gives only the first 10 of each folder then,
+	 * without a link to the others.
+	 *
 	 * @param string $userId
+	 * @param string $folderId
+	 * @param array $params
 	 * @return array
 	 */
-	public function getContactsInTopFolder(string $userId): array {
-		$endPoint = 'me/contacts';
-		$contacts = [];
-		$params = [
-			'$top' => 1000,
-		];
+	private function getFolderContacts(string $userId, string $folderId, array $params = []): array {
+		return $this->getAllPages($userId, 'me/contactFolders/' . rawurlencode($folderId) . '/contacts', $params);
+	}
+
+	/**
+	 * @param string $userId
+	 * @param string $endPoint a list of contacts or of contact folders
+	 * @param array $params
+	 * @return array the entries of all the pages, or the error if one of them cannot be read
+	 */
+	private function getAllPages(string $userId, string $endPoint, array $params = []): array {
+		$entries = [];
+		$params['$top'] = 1000;
 		do {
 			$result = $this->onedriveApiService->request($userId, $endPoint, $params);
 			if (isset($result['error'])) {
 				return $result;
 			}
-			$contacts = array_merge($contacts, $result['value'] ?? []);
-			if (isset($result['@odata.nextLink'])
-				&& $result['@odata.nextLink']
-				&& preg_match('/\$skip=\d/i', $result['@odata.nextLink'])) {
-				$params['$skip'] = preg_replace('/.*\$skip=/', '', $result['@odata.nextLink']);
-			}
-		} while (isset($result['@odata.nextLink']) && $result['@odata.nextLink']);
-		return $contacts;
+			$entries = array_merge($entries, $result['value'] ?? []);
+			$params = OnedriveAPIService::getNextPageParams($result);
+		} while ($params !== null);
+		return $entries;
 	}
 
 	/**
@@ -153,7 +138,10 @@ class OnedriveContactAPIService {
 		$nbFailed = 0;
 
 		// top folder
-		$topFolderContacts = $this->getContactsInTopFolder($userId);
+		$topFolderContacts = $this->getAllPages($userId, 'me/contacts');
+		if (isset($topFolderContacts['error'])) {
+			return $topFolderContacts;
+		}
 		$topFolderName = 'Outlook contacts';
 		$importResult = $this->importFolder($userId, $topFolderName, $topFolderContacts);
 		$addressBooks = [$this->addressBookName($topFolderName)];
@@ -162,33 +150,22 @@ class OnedriveContactAPIService {
 		$nbSkipped += $importResult['nbSkipped'] ?? 0;
 		$nbFailed += $importResult['nbFailed'] ?? 0;
 
-		// all the ones in folders in one request
-		$endPoint = 'me/contactFolders';
-		$params = [
-			'$expand' => 'contacts',
-			'$top' => 100,
-		];
-		do {
-			$result = $this->onedriveApiService->request($userId, $endPoint, $params);
-			if (isset($result['error']) || !isset($result['value']) || !is_array($result['value'])) {
-				return $result;
+		$folders = $this->getAllPages($userId, 'me/contactFolders');
+		if (isset($folders['error'])) {
+			return $folders;
+		}
+		foreach ($folders as $folder) {
+			$folderContacts = $this->getFolderContacts($userId, $folder['id']);
+			if (isset($folderContacts['error'])) {
+				return $folderContacts;
 			}
-			foreach ($result['value'] as $folder) {
-				if (isset($folder['displayName'], $folder['contacts']) && is_array($folder['contacts'])) {
-					$importResult = $this->importFolder($userId, $folder['displayName'], $folder['contacts']);
-					$addressBooks[] = $this->addressBookName($folder['displayName']);
-					$nbAdded += $importResult['nbAdded'] ?? 0;
-					$nbUpdated += $importResult['nbUpdated'] ?? 0;
-					$nbSkipped += $importResult['nbSkipped'] ?? 0;
-					$nbFailed += $importResult['nbFailed'] ?? 0;
-				}
-			}
-			if (isset($result['@odata.nextLink'])
-				&& $result['@odata.nextLink']
-				&& preg_match('/\$skip=\d+/i', $result['@odata.nextLink'])) {
-				$params['$skip'] = preg_replace('/.*\$skip=/', '', $result['@odata.nextLink']);
-			}
-		} while (isset($result['@odata.nextLink']) && $result['@odata.nextLink']);
+			$importResult = $this->importFolder($userId, $folder['displayName'], $folderContacts);
+			$addressBooks[] = $this->addressBookName($folder['displayName']);
+			$nbAdded += $importResult['nbAdded'] ?? 0;
+			$nbUpdated += $importResult['nbUpdated'] ?? 0;
+			$nbSkipped += $importResult['nbSkipped'] ?? 0;
+			$nbFailed += $importResult['nbFailed'] ?? 0;
+		}
 		$this->auditLogger->log(Operation::ContactsImported, 'OneDrive contacts of user %s were imported into %s', [
 			'user_id' => $userId,
 			'address_books' => implode(', ', array_unique($addressBooks)),
