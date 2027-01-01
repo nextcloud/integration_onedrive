@@ -20,6 +20,7 @@ use Microsoft\Kiota\Http\Middleware\KiotaMiddleware;
 use Microsoft\Kiota\Http\Middleware\RetryHandler;
 use OCA\Onedrive\AppInfo\Application;
 use OCP\App\IAppManager;
+use OCP\AppFramework\Http;
 use OCP\AppFramework\Services\IAppConfig;
 use OCP\Http\Client\IClient;
 use OCP\Http\Client\IClientService;
@@ -276,7 +277,12 @@ class OnedriveAPIService {
 		} catch (ServerException|ClientException $e) {
 			// a string, so that whoever reports this error does not have to read a stream
 			$body = (string)$e->getResponse()->getBody();
-			$this->logger->warning('OneDrive API error : ' . $body, ['app' => Application::APP_ID]);
+			if ($e->getResponse()->getStatusCode() === Http::STATUS_NOT_FOUND && str_ends_with($endPoint, '/photo/$value')) {
+				// most contacts have no photo
+				$this->logger->debug('OneDrive API error : ' . $body, ['app' => Application::APP_ID]);
+			} else {
+				$this->logger->warning('OneDrive API error : ' . $body, ['app' => Application::APP_ID]);
+			}
 			return ['error' => $body];
 		} catch (ConnectException $e) {
 			$this->logger->warning('OneDrive API connection error : ' . $e->getMessage(), ['app' => Application::APP_ID]);

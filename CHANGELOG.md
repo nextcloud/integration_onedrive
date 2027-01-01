@@ -28,6 +28,10 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 - Show all the calendars in the settings, not only the first 10
 - Import all the contacts of a contact folder, not only the first 10
 - Import and count 1000 contacts or more; the import failed and the settings page started requests without an end
+- Import the contacts into an address book that was renamed after an earlier import, and a contact folder called "Outlook contacts"; the import failed
+- Do not save contacts twice when another contacts import is started before the first one is done
+- Import the photos of the contacts, they were left out
+- Write no warning to the log for each contact without a photo
 
 ## 3.7.0 - 2026-12-09
 

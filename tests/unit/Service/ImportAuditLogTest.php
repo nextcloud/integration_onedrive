@@ -17,8 +17,8 @@ use OCA\Onedrive\Service\OnedriveAPIService;
 use OCA\Onedrive\Service\OnedriveCalendarAPIService;
 use OCA\Onedrive\Service\OnedriveColorService;
 use OCA\Onedrive\Service\OnedriveContactAPIService;
-use OCP\Contacts\IManager as IContactManager;
 use OCP\IL10N;
+use OCP\Lock\ILockingProvider;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\LoggerInterface;
 
@@ -64,15 +64,13 @@ class ImportAuditLogTest extends TestCase {
 	private function importContacts(): array {
 		$cardDavBackend = $this->createMock(CardDavBackend::class);
 		$cardDavBackend->method('createAddressBook')->willReturn(1);
-		$contactsManager = $this->createMock(IContactManager::class);
-		$contactsManager->method('getUserAddressBooks')->willReturn([]);
 		$service = new OnedriveContactAPIService(
 			'integration_onedrive',
 			$this->createMock(LoggerInterface::class),
-			$contactsManager,
 			$cardDavBackend,
 			$this->apiService(),
 			$this->auditLogger(),
+			$this->createMock(ILockingProvider::class),
 		);
 		return $service->importContacts('alice');
 	}

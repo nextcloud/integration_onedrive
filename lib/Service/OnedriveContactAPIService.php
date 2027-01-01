@@ -13,7 +13,8 @@ use OCA\DAV\CardDAV\CardDavBackend;
 use OCA\Onedrive\AppInfo\Application;
 use OCA\Onedrive\AuditLog\AuditLogger;
 use OCA\Onedrive\AuditLog\Operation;
-use OCP\Contacts\IManager as IContactManager;
+use OCP\Lock\ILockingProvider;
+use OCP\Lock\LockedException;
 use Psr\Log\LoggerInterface;
 use Sabre\DAV\Exception\BadRequest;
 use Sabre\VObject\Component\VCard;
@@ -27,8 +28,6 @@ function startsWith(string $haystack, string $needle): bool {
 
 class OnedriveContactAPIService {
 	private LoggerInterface $logger;
-
-	private IContactManager $contactsManager;
 
 	private CardDavBackend $cdBackend;
 
@@ -56,13 +55,12 @@ class OnedriveContactAPIService {
 	public function __construct(
 		string $appName,
 		LoggerInterface $logger,
-		IContactManager $contactsManager,
 		CardDavBackend $cdBackend,
 		OnedriveAPIService $onedriveApiService,
 		private AuditLogger $auditLogger,
+		private ILockingProvider $lockingProvider,
 	) {
 		$this->logger = $logger;
-		$this->contactsManager = $contactsManager;
 		$this->cdBackend = $cdBackend;
 		$this->onedriveApiService = $onedriveApiService;
 	}
@@ -79,14 +77,23 @@ class OnedriveContactAPIService {
 		}
 		$nbContacts = count($contacts);
 
-		$folders = $this->getAllPages($userId, 'me/contactFolders', $select);
+		// one request for all the folders, it gives the first 1000 contacts of each, or 10 if Graph ignores the nested $top
+		$folders = $this->getAllPages($userId, 'me/contactFolders', ['$expand' => 'contacts($select=displayName;$top=1000)']);
+		if (isset($folders['error'])) {
+			// Microsoft does not document this request, it may not work with every account
+			$folders = $this->getAllPages($userId, 'me/contactFolders', $select);
+		}
 		if (isset($folders['error'])) {
 			return $folders;
 		}
 		foreach ($folders as $folder) {
-			$contacts = $this->getFolderContacts($userId, $folder['id'], $select);
-			if (isset($contacts['error'])) {
-				return $contacts;
+			$contacts = $folder['contacts'] ?? null;
+			if ($contacts === null || in_array(count($contacts), [10, 1000], true)) {
+				// there can be more
+				$contacts = $this->getFolderContacts($userId, $folder['id'], $select);
+				if (isset($contacts['error'])) {
+					return $contacts;
+				}
 			}
 			$nbContacts += count($contacts);
 		}
@@ -95,8 +102,8 @@ class OnedriveContactAPIService {
 	}
 
 	/**
-	 * The contacts are not read together with their folders: Microsoft Graph gives only the first 10 of each folder then,
-	 * without a link to the others.
+	 * All the contacts of a folder. Microsoft Graph gives only some of them together with the folder, without a link to
+	 * the others.
 	 *
 	 * @param string $userId
 	 * @param string $folderId
@@ -191,23 +198,21 @@ class OnedriveContactAPIService {
 		$nbUpdated = 0;
 		$nbSkipped = 0;
 		$nbFailed = 0;
-		$key = 0;
-		$addressBooks = $this->contactsManager->getUserAddressBooks();
-		$folderNameInNC = $this->addressBookName($folderName);
-		foreach ($addressBooks as $ab) {
-			if ($ab->getDisplayName() === $folderNameInNC) {
-				$key = intval($ab->getKey());
-				break;
+		$principal = 'principals/users/' . $userId;
+		$addressBookName = $this->addressBookName($folderName);
+		// the user can rename an address book, its URI stays the same
+		$key = $this->cdBackend->getAddressBooksByUri($principal, $addressBookName)['id'] ?? null;
+		if ($key === null) {
+			try {
+				$key = $this->cdBackend->createAddressBook($principal, $addressBookName, []);
+			} catch (Exception $e) {
+				// another import of the user created it at the same moment
+				$key = $this->cdBackend->getAddressBooksByUri($principal, $addressBookName)['id'] ?? throw $e;
 			}
-		}
-		$isAddressBookNew = false;
-		if ($key === 0) {
-			$key = $this->cdBackend->createAddressBook('principals/users/' . $userId, $folderNameInNC, []);
-			$isAddressBookNew = true;
 		}
 
 		foreach ($folderContacts as $c) {
-			$res = $this->importContact($userId, $c, $key, $isAddressBookNew);
+			$res = $this->importContact($userId, $c, $key);
 			if ($res === self::IMPORT_RESULT['CREATED']) {
 				$nbAdded++;
 			} elseif ($res === self::IMPORT_RESULT['UPDATED']) {
@@ -246,12 +251,14 @@ class OnedriveContactAPIService {
 			return null;
 		}
 
-		if (!isset($result['headers']['Content-Type'])) {
+		// the names are in lower case in an HTTP/2 answer
+		$headers = array_change_key_case($result['headers'] ?? []);
+		if (!isset($headers['content-type'])) {
 			return null;
 		}
 
 		/** @var string|string[] $contentType */
-		$contentType = $result['headers']['Content-Type'];
+		$contentType = $headers['content-type'];
 
 		if (is_array($contentType)) {
 			$type = $contentType[0] ?? '';
@@ -273,34 +280,30 @@ class OnedriveContactAPIService {
 	 * @param string $userId
 	 * @param array $c
 	 * @param $key
-	 * @param bool $isAddressBookNew
 	 * @return int
 	 * @throws InvalidDataException
 	 */
-	private function importContact(string $userId, array $c, $key, bool $isAddressBookNew): int {
+	private function importContact(string $userId, array $c, $key): int {
 		$cardUri = substr($c['id'], 0, 255);
 		$cardUri = str_replace('/', '_', $cardUri);
 
 		// check if contact exists and needs to be updated
-		$existingContact = null;
-		if (!$isAddressBookNew) {
-			$existingContact = $this->cdBackend->getCard($key, $cardUri);
-			if ($existingContact) {
-				$msoftUpdateTime = $c['lastModifiedDateTime'] ?? null;
-				if ($msoftUpdateTime === null) {
+		$existingContact = $this->cdBackend->getCard($key, $cardUri);
+		if ($existingContact) {
+			$msoftUpdateTime = $c['lastModifiedDateTime'] ?? null;
+			if ($msoftUpdateTime === null) {
+				$msoftUpdateTimestamp = 0;
+			} else {
+				try {
+					$msoftUpdateTimestamp = (new DateTime($msoftUpdateTime))->getTimestamp();
+				} catch (Exception|Throwable $e) {
 					$msoftUpdateTimestamp = 0;
-				} else {
-					try {
-						$msoftUpdateTimestamp = (new DateTime($msoftUpdateTime))->getTimestamp();
-					} catch (Exception|Throwable $e) {
-						$msoftUpdateTimestamp = 0;
-					}
 				}
+			}
 
-				if ($msoftUpdateTimestamp <= $existingContact['lastmodified']) {
-					$this->logger->debug('Skipping existing contact which is up-to-date', ['contact' => $c, 'app' => Application::APP_ID]);
-					return self::IMPORT_RESULT['SKIPPED'];
-				}
+			if ($msoftUpdateTimestamp <= $existingContact['lastmodified']) {
+				$this->logger->debug('Skipping existing contact which is up-to-date', ['contact' => $c, 'app' => Application::APP_ID]);
+				return self::IMPORT_RESULT['SKIPPED'];
 			}
 		}
 
@@ -422,12 +425,24 @@ class OnedriveContactAPIService {
 			}
 		}
 
-		if ($existingContact === null || $existingContact === false) {
+		if (!$existingContact) {
+			// the user can start another import while this one runs, only one of them may save the contact
+			$lock = Application::APP_ID . '/' . md5($key . '/' . $cardUri);
 			try {
+				$this->lockingProvider->acquireLock($lock, ILockingProvider::LOCK_EXCLUSIVE);
+			} catch (LockedException $e) {
+				return self::IMPORT_RESULT['SKIPPED'];
+			}
+			try {
+				if ($this->cdBackend->getCard($key, $cardUri)) {
+					return self::IMPORT_RESULT['SKIPPED'];
+				}
 				$this->cdBackend->createCard($key, $cardUri, $vCard->serialize());
 				return self::IMPORT_RESULT['CREATED'];
 			} catch (Throwable|Exception $e) {
 				$this->logger->warning('Error when creating contact "' . ($displayName ?? 'no name') . '"', ['contact' => $c, 'app' => Application::APP_ID]);
+			} finally {
+				$this->lockingProvider->releaseLock($lock, ILockingProvider::LOCK_EXCLUSIVE);
 			}
 		} else {
 			try {
