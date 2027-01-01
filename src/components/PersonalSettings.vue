@@ -296,16 +296,18 @@ export default {
 				'MailboxSettings.Read',
 				'offline_access',
 			]
+			const oauthState = Array.from(window.crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, '0')).join('')
 			const requestUrl = 'https://login.live.com/oauth20_authorize.srf'
 				+ '?client_id=' + encodeURIComponent(this.state.client_id)
 				+ '&response_type=code'
 				+ '&redirect_uri=' + encodeURIComponent(this.redirect_uri)
 				// doc mentions onedrive.readwrite, i fought quite some time to find those working scopes
 				+ '&scope=' + encodeURIComponent(scopes.join(' '))
+				+ '&state=' + encodeURIComponent(oauthState)
 
 			const req = {
 				values: {
-					// oauth_state: oauthState,
+					oauth_state: oauthState,
 					redirect_uri: this.redirect_uri,
 				},
 			}

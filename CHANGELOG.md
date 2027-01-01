@@ -34,6 +34,7 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 - Do not save contacts twice when another contacts import is started before the first one is done
 - Import the photos of the contacts, they were left out
 - Write no warning to the log for each contact without a photo
+- Check the OAuth state when an account is connected, like the GitHub, Jira and Notion integrations
 
 ## 3.7.0 - 2026-12-09
 

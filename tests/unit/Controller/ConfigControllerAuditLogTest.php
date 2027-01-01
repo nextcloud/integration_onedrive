@@ -128,8 +128,8 @@ class ConfigControllerAuditLogTest extends TestCase {
 	private function connectWithOauth(): void {
 		$this->storeClient();
 		// PersonalSettings.vue onOAuthClick(), then Microsoft redirects back
-		$this->createController()->setConfig(['redirect_uri' => 'https://cloud.example/index.php/apps/integration_onedrive/oauth-redirect']);
-		$this->createController()->oauthRedirect('the-code');
+		$this->createController()->setConfig(['oauth_state' => 'the-state', 'redirect_uri' => 'https://cloud.example/index.php/apps/integration_onedrive/oauth-redirect']);
+		$this->createController()->oauthRedirect('the-code', 'the-state');
 	}
 
 	public function testOauthConnectWritesOneConnectedEntry(): void {
@@ -157,6 +157,42 @@ class ConfigControllerAuditLogTest extends TestCase {
 		$this->connectWithOauth();
 
 		$this->assertSame([], $this->entries);
+	}
+
+	public static function provideAnswersThatDoNotBelongToTheSignIn(): array {
+		return [
+			'no sign-in was started, no state' => [null, ''],
+			'no sign-in was started' => [null, 'the-state'],
+			'the sign-in is over, no state' => ['', ''],
+			'no state' => ['the-state', ''],
+			'a part of the state' => ['the-state', 'the-stat'],
+			'another state, as long' => ['the-state', 'THE-STATE'],
+		];
+	}
+
+	/**
+	 * @dataProvider provideAnswersThatDoNotBelongToTheSignIn
+	 */
+	public function testAnAnswerThatDoesNotBelongToTheSignInChangesNothing(?string $storedState, string $state): void {
+		$this->storeClient();
+		$connection = ['token' => 'enc:0:old', 'refresh_token' => 'enc:0:old', 'user_id' => 'ms-user-0', 'user_name' => 'John Doe', 'redirect_uri' => 'https://cloud.example/'];
+		$this->userValues = $connection + ($storedState === null ? [] : ['oauth_state' => $storedState]);
+
+		$response = $this->createController()->oauthRedirect('the-code', $state);
+
+		$this->assertSame($connection + ['oauth_state' => ''], $this->userValues);
+		$this->assertSame([], $this->entries);
+		$this->assertStringContainsString('onedriveToken=error', $response->getRedirectURL());
+	}
+
+	public function testTheStateIsGoodForOneAnswerOnly(): void {
+		$this->connectWithOauth();
+		$this->me = ['displayName' => 'John Doe'];
+
+		$this->createController()->oauthRedirect('another-code', 'the-state');
+
+		$this->assertSame('Jane Doe', $this->userValues['user_name']);
+		$this->assertCount(1, $this->entries);
 	}
 
 	public function testFailedOauthRedirectWritesNoEntry(): void {

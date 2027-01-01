@@ -59,7 +59,7 @@ class LazyAppConfigTest extends TestCase {
 	private array $appValues = [];
 
 	/** @var array<string, string> what the mocked user preferences hold */
-	private array $userValues = [];
+	private array $userValues = ['oauth_state' => 'the-state'];
 
 	/** @var list<array> every app config read and write, with its lazy flag */
 	private array $appConfigCalls = [];
@@ -234,7 +234,7 @@ class LazyAppConfigTest extends TestCase {
 		$urlGenerator->method('linkToRoute')->willReturnArgument(0);
 		$this->mocks[IURLGenerator::class] = $urlGenerator;
 
-		$response = $this->instantiateConfigController()->oauthRedirect('the-code');
+		$response = $this->instantiateConfigController()->oauthRedirect('the-code', 'the-state');
 
 		$this->assertSame('settings.PersonalSettings.index?onedriveToken=success', $response->getRedirectURL());
 	}
@@ -269,7 +269,7 @@ class LazyAppConfigTest extends TestCase {
 		);
 		$this->mocks[IURLGenerator::class] = $urlGenerator;
 
-		$this->instantiateConfigController()->oauthRedirect('the-code');
+		$this->instantiateConfigController()->oauthRedirect('the-code', 'the-state');
 
 		$this->assertSame($expectedName, $storedUserValues['user_name'] ?? null);
 		$this->assertSame(['username' => $expectedName], $routeParams['integration_onedrive.config.popupSuccessPage'] ?? null);
@@ -348,7 +348,7 @@ class LazyAppConfigTest extends TestCase {
 		$apiService->method('request')->willReturn(['displayName' => 'Jane']);
 		$this->mocks[OnedriveAPIService::class] = $apiService;
 
-		$this->instantiateConfigController()->oauthRedirect('the-code');
+		$this->instantiateConfigController()->oauthRedirect('the-code', 'the-state');
 
 		$this->assertSame([
 			['get', 'client_id', true],

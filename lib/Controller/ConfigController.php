@@ -189,11 +189,13 @@ class ConfigController extends Controller {
 	 * Receive oauth code and get oauth access token
 	 *
 	 * @param string $code request code to use when requesting oauth token
+	 * @param string $state the value the settings page sent to Microsoft, it comes back with the code
 	 * @return RedirectResponse to user settings
 	 */
 	#[NoAdminRequired]
 	#[NoCSRFRequired]
-	public function oauthRedirect(string $code = ''): RedirectResponse {
+	public function oauthRedirect(string $code = '', string $state = ''): RedirectResponse {
+		$configState = $this->config->getUserValue($this->userId, Application::APP_ID, 'oauth_state');
 		$clientID = $this->appConfig->getAppValueString('client_id', lazy: true);
 		$clientSecret = $this->appConfig->getAppValueString('client_secret', lazy: true);
 		$clientSecret = $clientSecret === '' ? '' : $this->crypto->decrypt($clientSecret);
@@ -201,14 +203,13 @@ class ConfigController extends Controller {
 		// anyway, reset state
 		$this->config->setUserValue($this->userId, Application::APP_ID, 'oauth_state', '');
 
-		if ($clientID && $clientSecret && $code !== '') {
+		if ($clientID && $clientSecret && $code !== '' && $configState !== '' && hash_equals($configState, $state)) {
 			$redirectUri = $this->config->getUserValue($this->userId, Application::APP_ID, 'redirect_uri');
 			/** @var array{error?: string, access_token?: string, refresh_token?: string, scope?: string, expires_in?: string, user_id?: string} $result */
 			$result = $this->onedriveAPIService->requestOAuthAccessToken([
 				'client_id' => $clientID,
 				'client_secret' => $clientSecret,
 				'code' => $code,
-				// 'state' => $state,
 				'grant_type' => 'authorization_code',
 				'redirect_uri' => $redirectUri,
 			]);
