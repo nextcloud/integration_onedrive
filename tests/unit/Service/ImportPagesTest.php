@@ -21,6 +21,8 @@ use OCP\Lock\ILockingProvider;
 use OCP\Lock\LockedException;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\LoggerInterface;
+use Sabre\DAV\Exception\BadRequest;
+use Sabre\DAV\Exception\Conflict;
 
 /**
  * Checks that calendars, events and contacts are read from all the pages Microsoft Graph splits its lists into
@@ -58,7 +60,16 @@ class ImportPagesTest extends TestCase {
 	/** this contact cannot be saved */
 	private string $refusedContact = '';
 
-	/** @var list<string> what the import does with each contact */
+	/** the calendar of an earlier import */
+	private ?array $calendar = null;
+
+	/** @var array<string, \Exception> the events the server refuses to save */
+	private array $refusedEvents = [];
+
+	/** @var list<string> */
+	private array $logged = [];
+
+	/** @var list<string> what the import does with each contact or event */
 	private array $steps = [];
 
 	/** @var array<string, int> the address book each contact was saved in */
@@ -122,15 +133,36 @@ class ImportPagesTest extends TestCase {
 
 	private function calendarService(): OnedriveCalendarAPIService {
 		$calDavBackend = $this->createMock(CalDavBackend::class);
-		$calDavBackend->method('createCalendar')->willReturn(1);
+		$calDavBackend->method('getCalendarByUri')->willReturnCallback(function (string $principal, string $uri): ?array {
+			$this->assertSame('principals/users/alice', $principal);
+			$this->assertSame('Work (Microsoft Calendar import)', $uri);
+			return $this->calendar;
+		});
+		$calDavBackend->method('restoreCalendar')->willReturnCallback(function (int $id): void {
+			$this->steps[] = "restore calendar $id";
+		});
+		$calDavBackend->method('createCalendar')->willReturnCallback(function (): int {
+			$this->steps[] = 'create calendar';
+			return 1;
+		});
 		$calDavBackend->method('createCalendarObject')->willReturnCallback(function ($calendarId, string $uri): string {
+			$this->steps[] = "save $uri in $calendarId";
+			if (isset($this->refusedEvents[$uri])) {
+				throw $this->refusedEvents[$uri];
+			}
 			$this->stored[] = $uri;
 			return '"etag"';
 		});
+		$logger = $this->createMock(LoggerInterface::class);
+		foreach (['info', 'warning'] as $level) {
+			$logger->method($level)->willReturnCallback(function (string $message) use ($level): void {
+				$this->logged[] = "$level: $message";
+			});
+		}
 		$l10n = $this->createMock(IL10N::class);
 		$l10n->method('t')->willReturnArgument(0);
 		return new OnedriveCalendarAPIService(
-			$this->createMock(LoggerInterface::class),
+			$logger,
 			$l10n,
 			$calDavBackend,
 			$this->createMock(OnedriveColorService::class),
@@ -259,6 +291,46 @@ class ImportPagesTest extends TestCase {
 		$this->assertSame(self::ERROR, $this->calendarService()->importCalendar('alice', 'cal-1', 'Work'));
 		$this->assertSame(self::ids('event', 100), $this->stored);
 		$this->assertSame(0, $this->auditEntries);
+	}
+
+	public static function provideCalendarsOfAnEarlierImport(): array {
+		return [
+			'no calendar' => [null, ['create calendar', 'save event1 in 1']],
+			'a calendar' => [['id' => 7, '{http://nextcloud.com/ns}deleted-at' => null], ['save event1 in 7']],
+			'a calendar in the trash bin' => [['id' => 7, '{http://nextcloud.com/ns}deleted-at' => 1798800000], ['restore calendar 7', 'save event1 in 7']],
+		];
+	}
+
+	/**
+	 * @dataProvider provideCalendarsOfAnEarlierImport
+	 */
+	public function testEventsAreSavedInACalendarThatTheUserCanSee(?array $calendar, array $steps): void {
+		$this->lists['me/calendars/cal-1/events'] = self::entries('event', 1);
+		$this->calendar = $calendar;
+
+		$this->assertSame(1, $this->calendarService()->importCalendar('alice', 'cal-1', 'Work')['nbAdded'] ?? null);
+		$this->assertSame($steps, $this->steps);
+	}
+
+	public function testAnEventThatExistsIsNoWarning(): void {
+		$this->lists['me/calendars/cal-1/events'] = self::entries('event', 6);
+		$this->refusedEvents = [
+			'event1' => new BadRequest('Calendar object with uid already exists in this calendar collection.'),
+			'event2' => new Conflict('Calendar object with uid already exists in this calendar collection.'),
+			'event3' => new BadRequest('The event is broken'),
+			'event4' => new Conflict('Another conflict'),
+			'event5' => new \RuntimeException('The database is gone'),
+		];
+
+		$this->assertSame(1, $this->calendarService()->importCalendar('alice', 'cal-1', 'Work')['nbAdded'] ?? null);
+		$this->assertSame(['event6'], $this->stored);
+		$this->assertSame([
+			'info: Skip existing event "no title"',
+			'info: Skip existing event "no title"',
+			'warning: Error when creating calendar event "no title" The event is broken',
+			'warning: Error when creating calendar event "no title" Another conflict',
+			'warning: Error when creating calendar event "no title" The database is gone',
+		], $this->logged);
 	}
 
 	public static function provideNumbersOfContacts(): array {
