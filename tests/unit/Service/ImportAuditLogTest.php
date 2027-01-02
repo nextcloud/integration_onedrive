@@ -17,6 +17,7 @@ use OCA\Onedrive\Service\OnedriveAPIService;
 use OCA\Onedrive\Service\OnedriveCalendarAPIService;
 use OCA\Onedrive\Service\OnedriveColorService;
 use OCA\Onedrive\Service\OnedriveContactAPIService;
+use OCP\IDBConnection;
 use OCP\IL10N;
 use OCP\Lock\ILockingProvider;
 use PHPUnit\Framework\TestCase;
@@ -71,6 +72,7 @@ class ImportAuditLogTest extends TestCase {
 			$this->apiService(),
 			$this->auditLogger(),
 			$this->createMock(ILockingProvider::class),
+			$this->createMock(IDBConnection::class),
 		);
 		return $service->importContacts('alice');
 	}

@@ -16,6 +16,7 @@ use OCA\DAV\CardDAV\CardDavBackend;
 use OCA\Onedrive\AuditLog\AuditLogger;
 use OCA\Onedrive\Service\OnedriveAPIService;
 use OCA\Onedrive\Service\OnedriveContactAPIService;
+use OCP\IDBConnection;
 use OCP\Lock\ILockingProvider;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\LoggerInterface;
@@ -65,6 +66,7 @@ class ContactPhotoImportTest extends TestCase {
 			$apiService,
 			$this->createMock(AuditLogger::class),
 			$this->createMock(ILockingProvider::class),
+			$this->createMock(IDBConnection::class),
 		);
 
 		$service->importContacts('alice');
@@ -110,6 +112,7 @@ class ContactPhotoImportTest extends TestCase {
 			$apiService,
 			$this->createMock(AuditLogger::class),
 			$this->createMock(ILockingProvider::class),
+			$this->createMock(IDBConnection::class),
 		);
 
 		$this->assertSame($expected + ['nbSkipped' => 0, 'nbFailed' => 1], $service->importContacts('alice'));
@@ -142,6 +145,7 @@ class ContactPhotoImportTest extends TestCase {
 			$apiService,
 			$this->createMock(AuditLogger::class),
 			$this->createMock(ILockingProvider::class),
+			$this->createMock(IDBConnection::class),
 		);
 
 		$this->expectExceptionMessage('The database is gone');

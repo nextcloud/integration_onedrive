@@ -15,6 +15,8 @@ use OCA\DAV\CardDAV\CardDavBackend;
 use OCA\Onedrive\AppInfo\Application;
 use OCA\Onedrive\AuditLog\AuditLogger;
 use OCA\Onedrive\AuditLog\Operation;
+use OCP\DB\QueryBuilder\IQueryBuilder;
+use OCP\IDBConnection;
 use OCP\Lock\ILockingProvider;
 use OCP\Lock\LockedException;
 use Psr\Log\LoggerInterface;
@@ -61,6 +63,7 @@ class OnedriveContactAPIService {
 		OnedriveAPIService $onedriveApiService,
 		private AuditLogger $auditLogger,
 		private ILockingProvider $lockingProvider,
+		private IDBConnection $db,
 	) {
 		$this->logger = $logger;
 		$this->cdBackend = $cdBackend;
@@ -202,14 +205,18 @@ class OnedriveContactAPIService {
 		$nbFailed = 0;
 		$principal = 'principals/users/' . $userId;
 		$addressBookName = $this->addressBookName($folderName);
+		$addressBookUri = DavName::uri($addressBookName);
 		// the user can rename an address book, its URI stays the same
-		$key = $this->cdBackend->getAddressBooksByUri($principal, $addressBookName)['id'] ?? null;
+		$key = $this->cdBackend->getAddressBooksByUri($principal, $addressBookUri)['id'] ?? null;
+		if ($key === null && str_contains($addressBookName, '/')) {
+			$key = $this->repairAddressBook($principal, $addressBookName, $addressBookUri);
+		}
 		if ($key === null) {
 			try {
-				$key = $this->cdBackend->createAddressBook($principal, $addressBookName, []);
+				$key = $this->cdBackend->createAddressBook($principal, $addressBookUri, ['{DAV:}displayname' => DavName::displayName($addressBookName)]);
 			} catch (Exception $e) {
 				// another import of the user created it at the same moment
-				$key = $this->cdBackend->getAddressBooksByUri($principal, $addressBookName)['id'] ?? throw $e;
+				$key = $this->cdBackend->getAddressBooksByUri($principal, $addressBookUri)['id'] ?? throw $e;
 			}
 		}
 
@@ -240,10 +247,29 @@ class OnedriveContactAPIService {
 	}
 
 	/**
-	 * @return string the name and URI of the address book the contacts of an Outlook folder are imported into
+	 * @return string the name of the address book the contacts of an Outlook folder are imported into, see DavName for its URI
 	 */
 	private function addressBookName(string $folderName): string {
 		return $folderName . ' (Microsoft calendar)';
+	}
+
+	/**
+	 * Give an address book of an earlier version, which used the name as the address, one that can be opened.
+	 *
+	 * @return ?int its ID, null if there is none
+	 */
+	private function repairAddressBook(string $principal, string $oldUri, string $newUri): ?int {
+		$key = $this->cdBackend->getAddressBooksByUri($principal, $oldUri)['id'] ?? null;
+		if ($key === null) {
+			return null;
+		}
+		// the server has no function for this, as it has moveCalendar() for calendars
+		$query = $this->db->getQueryBuilder();
+		$query->update('addressbooks')
+			->set('uri', $query->createNamedParameter($newUri))
+			->where($query->expr()->eq('id', $query->createNamedParameter($key, IQueryBuilder::PARAM_INT)))
+			->executeStatement();
+		return (int)$key;
 	}
 
 	/**

@@ -16,6 +16,7 @@ use OCA\Onedrive\Service\OnedriveAPIService;
 use OCA\Onedrive\Service\OnedriveCalendarAPIService;
 use OCA\Onedrive\Service\OnedriveColorService;
 use OCA\Onedrive\Service\OnedriveContactAPIService;
+use OCP\IDBConnection;
 use OCP\IL10N;
 use OCP\Lock\ILockingProvider;
 use OCP\Lock\LockedException;
@@ -220,6 +221,7 @@ class ImportPagesTest extends TestCase {
 			$this->apiService(),
 			$this->auditLogger(),
 			$lockingProvider,
+			$this->createMock(IDBConnection::class),
 		);
 	}
 

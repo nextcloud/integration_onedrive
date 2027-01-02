@@ -31,6 +31,9 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 - Show all the calendars in the settings, not only the first 10
 - Bring a deleted calendar back from the trash bin when it is imported again; the import was successful, but the calendar stayed in the trash bin
 - Write no warning to the log for each event that was imported before
+- Import calendars and contact folders with a slash in their name so that they can be opened; those that were imported before can be opened after the next import
+- Import calendars and contact folders with a long name; before, the import ended with an error
+- Import events of other systems that have a long ID; before, they were left out, and only the log said so
 - Import all the contacts of a contact folder, not only the first 10
 - Import and count 1000 contacts or more; the import failed and the settings page started requests without an end
 - Import the contacts into an address book that was renamed after an earlier import, and a contact folder called "Outlook contacts"; the import failed

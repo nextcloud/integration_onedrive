@@ -148,11 +148,21 @@ class OnedriveCalendarAPIService {
 		$categories = $this->getCategories($userId);
 
 		$newCalName = trim($calName) . ' (' . $this->l10n->t('Microsoft Calendar import') . ')';
+		$principal = 'principals/users/' . $userId;
+		$calUri = DavName::uri($newCalName);
 		/** @var ?string $ncCalId */
-		$ncCalId = $this->calendarExists($userId, $newCalName);
+		$ncCalId = $this->calendarExists($userId, $calUri);
+		if (is_null($ncCalId) && str_contains($newCalName, '/')) {
+			// imported by an earlier version, which used the name as the address: nobody could open this calendar
+			$ncCalId = $this->calendarExists($userId, $newCalName);
+			if (!is_null($ncCalId)) {
+				$this->caldavBackend->moveCalendar($newCalName, $principal, $principal, $calUri);
+			}
+		}
 		if (is_null($ncCalId)) {
+			$params['{DAV:}displayname'] = DavName::displayName($newCalName);
 			/** @var string $ncCalId */
-			$ncCalId = $this->caldavBackend->createCalendar('principals/users/' . $userId, $newCalName, $params);
+			$ncCalId = $this->caldavBackend->createCalendar($principal, $calUri, $params);
 		}
 
 		date_default_timezone_set('UTC');
@@ -166,8 +176,8 @@ class OnedriveCalendarAPIService {
 				. 'PRODID:NextCloud Calendar' . "\n"
 				. 'BEGIN:VEVENT' . "\n";
 
-			/** @var string $objectUri */
-			$objectUri = $e['iCalUId'];
+			// the ID of an event that another system made can be long
+			$objectUri = DavName::uri((string)$e['iCalUId']);
 			$calData .= 'UID:' . $ncCalId . '-' . $objectUri . "\n";
 			$calData .= isset($e['subject'])
 				? 'SUMMARY:' . substr(str_replace("\n", '\n', $e['subject']), 0, 250) . "\n"
