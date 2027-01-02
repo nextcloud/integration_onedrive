@@ -105,24 +105,42 @@ class Notifier implements INotifier {
 
 		switch ($notification->getSubject()) {
 			case 'import_onedrive_finished':
-				/** @var array{nbImported?: string, nbFailed?: string, nbSkipped?: string, failedFiles?: string[], targetPath: string} $p */
+				/** @var array{nbImported?: string, nbFailed?: string, nbSkipped?: string, failedFiles?: string[], nbFailedFolders?: string, failedFolders?: string[], targetPath: string} $p */
 				$p = $notification->getSubjectParameters();
 				$nbImported = (int)($p['nbImported'] ?? 0);
 				$nbFailed = (int)($p['nbFailed'] ?? 0);
 				$nbSkipped = (int)($p['nbSkipped'] ?? 0);
 				$failedFiles = is_array($p['failedFiles'] ?? null) ? $p['failedFiles'] : [];
+				$nbFailedFolders = (int)($p['nbFailedFolders'] ?? 0);
+				$failedFolders = is_array($p['failedFolders'] ?? null) ? $p['failedFolders'] : [];
 				$targetPath = $p['targetPath'];
 				$content = $l->n('%n file was imported from OneDrive storage.', '%n files were imported from OneDrive storage.', $nbImported)
 					. $this->whatElseHappened($l, $nbSkipped, $nbFailed);
+				if ($nbFailedFolders > 0) {
+					$content .= ' ' . $l->n(
+						'%n folder could not be read, files from it may be missing, check the server logs for details.',
+						'%n folders could not be read, files from them may be missing, check the server logs for details.',
+						$nbFailedFolders
+					);
+				}
 
+				$messages = [];
 				if ($failedFiles !== []) {
 					$names = implode(', ', $failedFiles);
 					$nbMore = $nbFailed - count($failedFiles);
-					$notification->setParsedMessage(
-						$nbMore > 0
-							? $l->t('Could not download: %1$s, and %2$s more', [$names, (string)$nbMore])
-							: $l->t('Could not download: %s', [$names])
-					);
+					$messages[] = $nbMore > 0
+						? $l->t('Could not download: %1$s, and %2$s more', [$names, (string)$nbMore])
+						: $l->t('Could not download: %s', [$names]);
+				}
+				if ($failedFolders !== []) {
+					$names = implode(', ', $failedFolders);
+					$nbMore = $nbFailedFolders - count($failedFolders);
+					$messages[] = $nbMore > 0
+						? $l->t('Could not read: %1$s, and %2$s more', [$names, (string)$nbMore])
+						: $l->t('Could not read: %s', [$names]);
+				}
+				if ($messages !== []) {
+					$notification->setParsedMessage(implode('; ', $messages));
 				}
 				$notification->setParsedSubject($content)
 					->setIcon($this->url->getAbsoluteURL($this->url->imagePath(Application::APP_ID, 'app-dark.svg')))

@@ -17,6 +17,9 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 ### Fixed
 
 - Count the files of every folder an import batch continues
+- Try a folder again when OneDrive could not list its files, and name it in the notification when it still fails; before, the import left it out and the notification did not say so
+- Wait and try again when OneDrive cannot be reached in the middle of a files import; before, the import stopped at once
+- When OneDrive could not list a later page of a folder and the import lists the folder from the start again, do not count the files of the pages it walks again in the same batch as files that were already there
 - Continue a files import on its own after a batch was killed, and download the file it was cutting again unless it changed since, stays locked or cannot be deleted
 - Continue a files import that was stuck before the update; the file it was cutting stays cut
 - Import files that can be read when server-side encryption is enabled; on an SFTP external storage, Nextcloud 34 still cannot read its encrypted files
