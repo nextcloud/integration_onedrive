@@ -100,6 +100,9 @@ class OnedriveStorageAPIService {
 	/** After this many interruptions in a row at the same point the import gives up on the file being downloaded, or stops. */
 	private const MAX_INTERRUPTIONS = 3;
 
+	/** how often an import tries what OneDrive does not answer for, without a full batch in between */
+	private const MAX_FOLDER_TRIES = 3;
+
 	/**
 	 * @var string
 	 */
@@ -144,6 +147,9 @@ class OnedriveStorageAPIService {
 
 	/** @var list<string> the files counted once already, see FILE_COUNTED */
 	private array $countedFiles = [];
+
+	/** @var array<string, true> the folders the running batch could not list, by their path */
+	private array $failedFolders = [];
 
 	/** The folder the running batch imports into, noted with the file it writes, see isInImportFolder(). */
 	private ?string $importFolderPath = null;
@@ -238,6 +244,7 @@ class OnedriveStorageAPIService {
 			$this->config->deleteUserValue($userId, Application::APP_ID, 'failed_files');
 			$this->config->deleteUserValue($userId, Application::APP_ID, 'import_tree');
 			$this->config->deleteUserValue($userId, Application::APP_ID, 'onedrive_import_interruptions');
+			$this->config->deleteUserValue($userId, Application::APP_ID, 'onedrive_import_folder_tries');
 			$this->config->deleteUserValue($userId, Application::APP_ID, 'onedrive_import_counted');
 			// a cut file the previous import left, and that is still there: the new import says so when it writes into
 			// the same folder, where it meets that file
@@ -477,6 +484,14 @@ class OnedriveStorageAPIService {
 				];
 			}
 		}
+		$failedFolders = $result['failedFolders'] ?? [];
+		if ($failedFolders !== []) {
+			$tries = (int)$this->config->getUserValue($userId, Application::APP_ID, 'onedrive_import_folder_tries', '0') + 1;
+			if ($tries < self::MAX_FOLDER_TRIES) {
+				$this->config->setUserValue($userId, Application::APP_ID, 'onedrive_import_folder_tries', (string)$tries);
+				$result = ['targetPath' => $targetPath, 'finished' => false, 'tryFoldersLater' => true];
+			}
+		}
 		if (isset($result['error']) || (isset($result['finished']) && $result['finished'])) {
 			// a noted cut file that stays locked keeps its note and a job, which delete it once it is unlocked
 			$cutFileWaits = !$this->settleCutFileNote($userId, false);
@@ -507,6 +522,7 @@ class OnedriveStorageAPIService {
 			$this->config->setUserValue($userId, Application::APP_ID, 'last_onedrive_import_timestamp', '0');
 			$this->config->deleteUserValue($userId, Application::APP_ID, 'import_tree');
 			$this->config->deleteUserValue($userId, Application::APP_ID, 'onedrive_import_interruptions');
+			$this->config->deleteUserValue($userId, Application::APP_ID, 'onedrive_import_folder_tries');
 			$this->config->deleteUserValue($userId, Application::APP_ID, 'onedrive_import_counted');
 			$this->config->setUserValue($userId, Application::APP_ID, 'onedrive_import_running', '0');
 			$this->config->deleteUserValue($userId, Application::APP_ID, 'onedrive_import_job_last_start');
@@ -528,7 +544,13 @@ class OnedriveStorageAPIService {
 					'nbSkipped' => $nbSkipped,
 					'failedFiles' => $failedFiles,
 					'targetPath' => $targetPath,
-				]);
+				] + ($failedFolders === [] ? [] : [
+					'nbFailedFolders' => count($failedFolders),
+					'failedFolders' => array_map(
+						static fn (string $path): string => $path === '' ? '/' : $path,
+						array_slice($failedFolders, 0, self::MAX_REPORTED_FAILED_FILES)
+					),
+				]));
 			} else {
 				// the import ends here without having seen the whole drive, say so instead
 				// of leaving the user with an import that stopped for no visible reason
@@ -547,9 +569,11 @@ class OnedriveStorageAPIService {
 			$this->config->setUserValue($userId, Application::APP_ID, 'last_onedrive_import_timestamp', (string)$ts);
 			// marked as over before the next batch is due, so that no cron process takes this one for alive
 			$this->config->setUserValue($userId, Application::APP_ID, 'onedrive_import_running', '0');
-			if (!empty($result['waitForLock'])) {
-				$this->jobList->scheduleAfter(ImportOnedriveJob::class, $this->nextCheck($nowTs, $timeout), $jobArgument);
+			if (!empty($result['waitForLock']) || !empty($result['tryFoldersLater'])) {
+				$this->jobList->scheduleAfter(ImportOnedriveJob::class, $this->nextCheck($ts, $timeout), $jobArgument);
 			} else {
+				// a full batch, so the import gets on: the tries start anew
+				$this->config->deleteUserValue($userId, Application::APP_ID, 'onedrive_import_folder_tries');
 				$this->jobList->add(ImportOnedriveJob::class, $jobArgument);
 			}
 		}
@@ -1043,10 +1067,12 @@ class OnedriveStorageAPIService {
 
 		$info = $this->getStorageSize($userId);
 		if (isset($info['error'])) {
-			return $info;
+			// what an import in progress has left is tried again, see importOnedriveJob()
+			return $info + ['failedFolders' => array_map(strval(...), array_keys($importTree))];
 		}
 		//		$onedriveStorageSize = $info['usageInStorage'];
 
+		$this->failedFolders = [];
 		// iterate on unfinished directory list retrieved with getUserValue
 		try {
 			if (count($importTree) === 0) {
@@ -1085,6 +1111,8 @@ class OnedriveStorageAPIService {
 			'targetPath' => $targetPath,
 			'finished' => true,
 			'totalSeenNumber' => $downloadResult['totalSeenNumber'],
+			// not all that is left in the tree: the subfolders of such a folder can be there again, already imported
+			'failedFolders' => array_keys(array_intersect_key($this->failedFolders, $importTree)),
 		];
 	}
 
@@ -1128,11 +1156,12 @@ class OnedriveStorageAPIService {
 		// Remember this directory as unfinished for as long as its listing is not
 		// exhausted. A batch that stops in the middle of it, because it reached its
 		// download size, has to come back to it, and to the page it stopped in.
-		$importTree[$path] = $resumeToken ?? self::DIR_NOT_STARTED;
+		$importTree[$path] = $resumeToken ?? ($resuming ? self::DIR_STARTED : self::DIR_NOT_STARTED);
 		$listingStartedOver = false;
-		// the files of a page an earlier batch had already started are not files that
-		// were "already there": this import downloaded them itself
-		$walkingThePageAgain = $resuming;
+		// the files of a page that is walked again are not files that were "already there": this import downloaded
+		// them itself. An earlier batch had already started the first page of a resumed directory.
+		$pagesToWalkAgain = $resuming ? 1 : 0;
+		$pagesWalked = 0;
 		do {
 			$this->heartbeat($userId);
 			$result = $this->onedriveApiService->request($userId, $endPoint, $params);
@@ -1146,17 +1175,20 @@ class OnedriveStorageAPIService {
 						['app' => Application::APP_ID]
 					);
 					$listingStartedOver = true;
+					// how many pages earlier batches walked is not known
+					$pagesToWalkAgain = $resuming ? PHP_INT_MAX : $pagesWalked;
+					// the tree keeps the page: a later batch tries it first when the first page fails now, too
 					unset($params['$skiptoken']);
-					$importTree[$path] = self::DIR_NOT_STARTED;
 					$subDirs = [];
 					continue;
 				}
 				// the directory stays in the tree: a later batch tries it again, and an
-				// import that ends before that at least says in the log what it missed
+				// import that ends without it tells the user, see importOnedriveJob()
 				$this->logger->warning(
 					'OneDrive error listing ' . ($path === '' ? 'the import folder' : $path) . ': ' . ($result['error'] ?? 'no file list in the answer'),
 					['app' => Application::APP_ID]
 				);
+				$this->failedFolders[$path] = true;
 				return [
 					'downloadedSize' => $newDownloadedSize,
 					'totalSeenNumber' => $newTotalSeenNumber,
@@ -1204,7 +1236,7 @@ class OnedriveStorageAPIService {
 					$importTree[$subPath] = self::DIR_NOT_STARTED;
 				}
 			}
-			if ($pageSkipped > 0 && !$walkingThePageAgain) {
+			if ($pageSkipped > 0 && $pagesToWalkAgain <= 0) {
 				// once per listing page, not per file: skipped files are frequent on re-imports
 				$this->saveProgress($userId, $importTree);
 				$nbSkipped = (int)$this->config->getUserValue($userId, Application::APP_ID, 'nb_skipped_files', '0');
@@ -1214,8 +1246,8 @@ class OnedriveStorageAPIService {
 				// folders left as often as a drive has folders.
 				$this->saveProgress($userId, $importTree);
 			}
-			// only the first page of a resumed directory is one an earlier batch had started
-			$walkingThePageAgain = false;
+			$pagesToWalkAgain--;
+			$pagesWalked++;
 
 			// prepare next page if any
 			if (isset($result['@odata.nextLink'])

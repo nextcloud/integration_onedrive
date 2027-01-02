@@ -104,6 +104,25 @@ class NotifierTest extends TestCase {
 		);
 	}
 
+	public function testFinishedWithoutAFolder(): void {
+		$this->prepare(
+			['nbImported' => 7, 'nbFailed' => 0, 'nbFailedFolders' => 1, 'failedFolders' => ['/Photos'], 'targetPath' => '/OneDrive import'],
+			'7 files were imported from OneDrive storage.'
+			. ' 1 folder could not be read, files from it may be missing, check the server logs for details.',
+			'Could not read: /Photos'
+		);
+	}
+
+	public function testFinishedWithoutSomeFilesAndManyFolders(): void {
+		$this->prepare(
+			['nbImported' => 7, 'nbFailed' => 1, 'failedFiles' => ['a.jpg'], 'nbFailedFolders' => 12, 'failedFolders' => ['/Photos', '/Docs/2020'], 'targetPath' => '/OneDrive import'],
+			'7 files were imported from OneDrive storage.'
+			. ' 1 file could not be downloaded, check the server logs for details.'
+			. ' 12 folders could not be read, files from them may be missing, check the server logs for details.',
+			'Could not download: a.jpg; Could not read: /Photos, /Docs/2020, and 10 more'
+		);
+	}
+
 	public function testFinishedWithSkippedFiles(): void {
 		$this->prepare(
 			['nbImported' => 7, 'nbFailed' => 0, 'nbSkipped' => 1993, 'targetPath' => '/OneDrive import'],

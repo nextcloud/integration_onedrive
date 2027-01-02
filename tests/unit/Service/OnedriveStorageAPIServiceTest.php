@@ -88,6 +88,21 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 	/** The listing that kills the batch, see killTheBatchWhileListing(). */
 	private ?string $killWhileListing = null;
 
+	/** the files on the first page of the root, next to the folder */
+	private array $firstPageFiles = [];
+
+	/** the files on a third page of the root, if it has one */
+	private array $thirdPageFiles = [];
+
+	/** folders on the first page of the root that OneDrive answers without a list for */
+	private array $foldersWithoutAList = [];
+
+	/** which requests for the list of a folder, or for 'page2' of the root, fail: the first, the second... */
+	private array $failingListings = [];
+
+	/** how often each list was asked for */
+	private array $listingsAsked = [];
+
 	/** @var string[] the errors the app logged */
 	private array $errors = [];
 
@@ -638,6 +653,11 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 				if ($endPoint === $this->killWhileListing) {
 					throw new KilledBatch();
 				}
+				$listing = $params['$skiptoken'] ?? $endPoint;
+				$this->listingsAsked[$listing] = ($this->listingsAsked[$listing] ?? 0) + 1;
+				if (in_array($this->listingsAsked[$listing], $this->failingListings[$listing] ?? [], true)) {
+					return ['error' => 'serviceUnavailable'];
+				}
 				if ($endPoint === 'me/drive') {
 					return $this->driveAnswersError ? ['error' => 'the token was revoked'] : ['quota' => ['used' => 1000]];
 				}
@@ -648,11 +668,19 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 					'@microsoft.graph.downloadUrl' => 'https://dl.example.org/' . $name,
 				] + (isset($this->listedSizes[$name]) ? ['size' => $this->listedSizes[$name]] : []);
 				if ($endPoint === 'me/drive/root/children') {
+					if (($params['$skiptoken'] ?? '') === 'page3') {
+						return ['value' => array_map($file, $this->thirdPageFiles)];
+					}
 					if (($params['$skiptoken'] ?? '') === 'page2') {
-						return ['value' => array_map($file, $this->secondPageFiles)];
+						return ['value' => array_map($file, $this->secondPageFiles)]
+							+ ($this->thirdPageFiles === [] ? [] : ['@odata.nextLink' => 'https://graph.example.org/me/drive/root/children?$skiptoken=page3']);
 					}
 					return [
-						'value' => [['name' => 'sub', 'id' => 'id-sub', 'folder' => []]],
+						'value' => [
+							['name' => 'sub', 'id' => 'id-sub', 'folder' => []],
+							...array_map(static fn (string $name) => ['name' => $name, 'id' => 'id-' . $name, 'folder' => []], $this->foldersWithoutAList),
+							...array_map($file, $this->firstPageFiles),
+						],
 						'@odata.nextLink' => 'https://graph.example.org/me/drive/root/children?$skiptoken=page2',
 					];
 				}
@@ -1085,6 +1113,237 @@ class OnedriveStorageAPIServiceTest extends TestCase {
 
 		$this->assertSame(['nested.jpg'], $this->downloadedFiles, 'the next batch listed it again');
 		$this->assertSame([], $importTree);
+	}
+
+	public static function provideFailingListings(): array {
+		$all = ['second-page-1.jpg', 'second-page-2.jpg', 'nested.jpg'];
+		$root = 'me/drive/root/children';
+		$sub = 'me/drive/root:%2Fsub:/children';
+		$always = range(1, 99);
+		return [
+			'a folder, once' => [[$sub => [1]], 2, $all, []],
+			'a folder, twice' => [[$sub => [1, 2]], 3, $all, []],
+			'a folder, always' => [[$sub => $always], 3, ['second-page-1.jpg', 'second-page-2.jpg'], ['/sub']],
+			'the whole drive, once' => [[$root => [1]], 2, $all, []],
+			'the whole drive, always' => [[$root => $always], 3, [], ['/']],
+			// a batch asks for it twice, the second time after it started the folder over
+			'the second page, once' => [['page2' => [1, 2]], 2, $all, []],
+			// the folder on the first page is imported and not named, although the last batch met it again
+			'the second page, always' => [['page2' => $always], 3, ['nested.jpg'], ['/']],
+			// the second batch comes to the folder twice, and the second time it works
+			'the second page, and a folder once in the same batch' => [['page2' => [1, 2, 3], $sub => [1]], 2, $all, []],
+			'the second page and a folder, always' => [['page2' => $always, $sub => $always], 3, [], ['/', '/sub']],
+			'the drive at the second try' => [[$sub => [1], 'me/drive' => [2]], 3, $all, []],
+		];
+	}
+
+	#[DataProvider('provideFailingListings')]
+	public function testAnImportTriesAFolderAgainAndThenSaysItIsMissing(array $failing, int $batches, array $files, array $reported): void {
+		$this->statefulDriveWithTwoRootPages(200);
+		$this->configStore['importing_onedrive'] = '1';
+		$this->failingListings = $failing;
+		$wait = null;
+		$this->jobList->method('scheduleAfter')->willReturnCallback(static function (string $job, int $at) use (&$wait): void {
+			$wait = $at - time();
+		});
+		// would run at once
+		$this->jobList->expects($this->never())->method('add');
+		$notified = null;
+		$this->captureNotification($notified);
+
+		for ($batch = 1; $batch < $batches; $batch++) {
+			$this->service->importOnedriveJob('user1');
+			$this->assertSame('1', $this->configStore['importing_onedrive'], 'the import is not over after batch ' . $batch);
+			$this->assertNull($notified, 'nothing is said yet');
+			$this->assertGreaterThan(60, $wait);
+		}
+		$this->service->importOnedriveJob('user1');
+
+		$this->assertSame('0', $this->configStore['importing_onedrive']);
+		$this->assertEqualsCanonicalizing($files, $this->downloadedFiles);
+		$this->assertSame('import_onedrive_finished', $notified['subject'] ?? null);
+		$this->assertSame(0, $notified['nbSkipped']);
+		$this->assertSame(count($reported), $notified['nbFailedFolders'] ?? 0);
+		$this->assertEqualsCanonicalizing($reported, $notified['failedFolders'] ?? []);
+		$this->assertArrayNotHasKey('import_tree', $this->configStore);
+		$this->assertArrayNotHasKey('onedrive_import_folder_tries', $this->configStore);
+	}
+
+	public function testAnImportStopsWhenTheDriveCannotBeReachedAtTheLastTryEither(): void {
+		$this->statefulDriveWithTwoRootPages(200);
+		$this->configStore['importing_onedrive'] = '1';
+		$this->failingListings = ['me/drive/root:%2Fsub:/children' => [1], 'me/drive' => [2, 3]];
+		$notified = null;
+		$this->captureNotification($notified);
+
+		$this->runTheImportJob(2);
+		$this->assertNull($notified);
+		$this->runTheImportJob(1);
+
+		$this->assertSame('import_onedrive_stopped', $notified['subject'] ?? null);
+		$this->assertSame('0', $this->configStore['importing_onedrive']);
+	}
+
+	public function testTheWaitForTheNextTryBeginsWhenTheBatchIsDone(): void {
+		$this->statefulDriveWithTwoRootPages(200);
+		$this->configStore['importing_onedrive'] = '1';
+		$this->failingListings = ['me/drive/root:%2Fsub:/children' => [1]];
+		$this->beforeConfigSet = static function (string $key): void {
+			if ($key === 'nb_imported_files') {
+				// two files, so this batch takes two seconds
+				sleep(1);
+			}
+		};
+		$wait = null;
+		$this->jobList->method('scheduleAfter')->willReturnCallback(static function (string $job, int $at) use (&$wait): void {
+			$wait = $at - time();
+		});
+
+		$this->service->importOnedriveJob('user1');
+
+		$this->assertCount(2, $this->downloadedFiles);
+		$this->assertGreaterThan(268, $wait, '270 seconds from now, not from the start of the batch');
+	}
+
+	public function testTheNotificationNamesTenFoldersAndCountsAllOfThem(): void {
+		$this->foldersWithoutAList = array_map(static fn (int $i) => 'folder' . $i, range(1, 12));
+		$this->statefulDriveWithTwoRootPages(200, ['/sub/nested.jpg']);
+		$this->configStore['importing_onedrive'] = '1';
+		$notified = null;
+		$this->captureNotification($notified);
+
+		$this->runTheImportJob();
+
+		$this->assertSame(12, $notified['nbFailedFolders']);
+		$this->assertSame(array_map(static fn (int $i) => '/folder' . $i, range(1, 10)), $notified['failedFolders']);
+		$this->assertSame(2, $notified['nbImported']);
+		$this->assertSame(1, $notified['nbSkipped'], 'the files of other folders are counted as always');
+	}
+
+	public function testABatchNamesOnlyTheFoldersItCouldNotListItself(): void {
+		$this->statefulDriveWithTwoRootPages(200);
+		$this->failingListings = ['me/drive/root:%2Fsub:/children' => [1], 'page2' => [2, 3]];
+		$importTree = [];
+		$this->assertSame(['/sub'], $this->service->importFiles('user1', '/Import', null, 0, 0, $importTree)['failedFolders']);
+
+		// the next batch of this process, of another import
+		$importTree = [];
+		$this->assertSame([''], $this->service->importFiles('user1', '/Import', null, 0, 0, $importTree)['failedFolders']);
+		$this->assertArrayHasKey('/sub', $importTree, 'still to do, but it did not fail');
+	}
+
+	public static function provideFoldersListedAgain(): array {
+		return [
+			'the second page fails once' => [['page2' => [1]]],
+			'the second page fails, and then the first one' => [['page2' => [1], 'me/drive/root/children' => [2]]],
+			'the second page fails for a whole batch' => [['page2' => [1, 2]]],
+			'the second page fails for a whole batch and once more' => [['page2' => [1, 2, 3]]],
+		];
+	}
+
+	#[DataProvider('provideFoldersListedAgain')]
+	public function testFilesOfAFolderThatIsListedAgainWereNotAlreadyThere(array $failing): void {
+		$this->firstPageFiles = ['first-page.jpg', 'there-before.jpg'];
+		$this->statefulDriveWithTwoRootPages(200, ['/there-before.jpg']);
+		$this->configStore['importing_onedrive'] = '1';
+		$this->failingListings = $failing;
+		$notified = null;
+		$this->captureNotification($notified);
+
+		$this->runTheImportJob();
+
+		$this->assertEqualsCanonicalizing(['first-page.jpg', 'second-page-1.jpg', 'second-page-2.jpg', 'nested.jpg'], $this->downloadedFiles);
+		$this->assertSame(4, $notified['nbImported']);
+		$this->assertSame(1, $notified['nbSkipped'], 'only the file that was there before the import');
+	}
+
+	public function testFilesOnThePagesAfterAFolderWasStartedOverAreCounted(): void {
+		$this->firstPageFiles = ['first-page.jpg'];
+		$this->statefulDriveWithTwoRootPages(200, ['/first-page.jpg', '/second-page-1.jpg', '/second-page-2.jpg', '/sub/nested.jpg']);
+		$this->configStore['importing_onedrive'] = '1';
+		$this->failingListings = ['page2' => [1]];
+		$notified = null;
+		$this->captureNotification($notified);
+
+		$this->runTheImportJob();
+
+		$this->assertSame([], $this->downloadedFiles);
+		$this->assertSame(4, $notified['nbSkipped']);
+	}
+
+	public function testTheNextBatchAsksForThePageThatFailedWhenTheFolderCannotBeStartedOver(): void {
+		$this->thirdPageFiles = ['third-page.jpg'];
+		$this->statefulDriveWithTwoRootPages(200);
+		$this->configStore['importing_onedrive'] = '1';
+		$this->failingListings = ['page3' => [1], 'me/drive/root/children' => [2]];
+		$notified = null;
+		$this->captureNotification($notified);
+
+		$this->runTheImportJob();
+
+		$this->assertEqualsCanonicalizing(['second-page-1.jpg', 'second-page-2.jpg', 'third-page.jpg', 'nested.jpg'], $this->downloadedFiles);
+		$this->assertSame(0, $notified['nbSkipped']);
+		$this->assertSame(1, $this->listingsAsked['page2'], 'the pages before are not listed again');
+	}
+
+	public function testOnlyThePageABatchStoppedInIsNotCountedByTheNextOne(): void {
+		$this->thirdPageFiles = ['third-page.jpg'];
+		$this->statefulDriveWithTwoRootPages(200, ['/second-page-1.jpg', '/third-page.jpg']);
+		$importTree = ['' => 'page2'];
+
+		$this->service->importFiles('user1', '/Import', null, 0, 0, $importTree);
+
+		$this->assertSame(['second-page-2.jpg'], $this->downloadedFiles);
+		$this->assertSame('1', $this->configStore['nb_skipped_files'] ?? '0');
+	}
+
+	public function testTheTriesStartAnewWhenTheImportBringsFilesInBetween(): void {
+		$this->statefulDriveWithTwoRootPages(200);
+		$this->configStore['importing_onedrive'] = '1';
+		// every batch ends after one file
+		$this->appConfig->method('getAppValueString')->willReturnCallback(
+			static fn (string $key, string $default = '', bool $lazy = false) => $key === 'import_batch_size' && $lazy ? '100' : $default
+		);
+		$this->failingListings = ['me/drive' => [2, 4], 'me/drive/root:%2Fsub:/children' => [1]];
+		$notified = null;
+		$this->captureNotification($notified);
+
+		$this->runTheImportJob(12);
+
+		$this->assertSame('import_onedrive_finished', $notified['subject'] ?? null);
+		$this->assertArrayNotHasKey('nbFailedFolders', $notified);
+		$this->assertEqualsCanonicalizing(['second-page-1.jpg', 'second-page-2.jpg', 'nested.jpg'], $this->downloadedFiles);
+	}
+
+	public function testAFolderABatchStoppedInStaysStartedWhenItsListFails(): void {
+		$this->statefulDriveWithTwoRootPages(200);
+		$this->failingListings = ['me/drive/root/children' => [1]];
+		$importTree = ['' => 'started'];
+
+		$this->service->importFiles('user1', '/Import', null, 0, 0, $importTree);
+
+		$this->assertSame(['' => 'started'], $importTree);
+	}
+
+	public function testANewImportTriesItsFoldersAsOftenAsTheOneBefore(): void {
+		$this->statefulDriveWithTwoRootPages(200);
+		$this->configStore['importing_onedrive'] = '1';
+		$this->failingListings = ['me/drive/root:%2Fsub:/children' => [1, 2, 3, 4]];
+		$notified = null;
+		$this->captureNotification($notified);
+		$this->runTheImportJob(2);
+		// cancelled while it waited for its last try
+		$this->configStore['importing_onedrive'] = '0';
+		$this->assertSame('2', $this->configStore['onedrive_import_folder_tries']);
+
+		$this->service->startImportOnedrive('user1');
+		$this->runTheImportJob(2);
+
+		$this->assertNull($notified, 'it has one more try');
+		$this->runTheImportJob(1);
+		$this->assertSame('import_onedrive_finished', $notified['subject'] ?? null);
+		$this->assertArrayNotHasKey('nbFailedFolders', $notified);
+		$this->assertContains('nested.jpg', $this->downloadedFiles);
 	}
 
 	public function testFolderIsStartedOverWhenItsRememberedPageIsGone(): void {
