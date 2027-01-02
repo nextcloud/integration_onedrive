@@ -9,6 +9,9 @@ declare(strict_types=1);
 
 namespace OCA\Onedrive\Tests;
 
+use GuzzleHttp\Exception\ConnectException;
+use GuzzleHttp\Exception\RequestException;
+use GuzzleHttp\Psr7\Request;
 use OCA\DAV\CardDAV\CardDavBackend;
 use OCA\Onedrive\AuditLog\AuditLogger;
 use OCA\Onedrive\Service\OnedriveAPIService;
@@ -71,5 +74,77 @@ class ContactPhotoImportTest extends TestCase {
 		$card = Reader::read($storedCards['contact_1']);
 		$this->assertSame('data:image/png;base64,' . base64_encode('png-bytes'), (string)$card->PHOTO);
 		$this->assertSame('PNG', (string)$card->PHOTO['TYPE']);
+	}
+
+	/**
+	 * The connection breaks at the photo of the second of three contacts
+	 *
+	 * @dataProvider provideConnectionErrors
+	 */
+	public function testTheImportGoesOnWhenTheConnectionBreaksAtAPhoto(bool $exists, array $expected, \Exception $error): void {
+		$contact = static fn (string $id): array => ['id' => $id, 'displayName' => $id, 'lastModifiedDateTime' => '2026-01-02T00:00:00Z', 'homeAddress' => [], 'businessAddress' => [], 'otherAddress' => []];
+		$apiService = $this->createMock(OnedriveAPIService::class);
+		$apiService->method('request')->willReturnCallback(static fn (string $userId, string $endPoint): array => match ($endPoint) {
+			'me/contacts' => ['value' => [$contact('first'), $contact('second'), $contact('third')]],
+			'me/contacts/second/photo/$value' => throw $error,
+			'me/contactFolders' => ['value' => []],
+			default => ['body' => 'png-bytes', 'headers' => ['content-type' => ['image/png']]],
+		});
+		$saved = [];
+		$cardDavBackend = $this->createMock(CardDavBackend::class);
+		$cardDavBackend->method('createAddressBook')->willReturn(1);
+		// an older version of each contact
+		$cardDavBackend->method('getCard')->willReturn($exists ? ['lastmodified' => 1] : false);
+		foreach (['createCard', 'updateCard'] as $method) {
+			$cardDavBackend->method($method)->willReturnCallback(function (int $addressBookId, string $cardUri) use (&$saved, $method): string {
+				$saved[] = $method . ' ' . $cardUri;
+				return '"etag"';
+			});
+		}
+		$logger = $this->createMock(LoggerInterface::class);
+		$logger->expects($this->once())->method('warning')->with($this->stringContains($error->getMessage()));
+		$service = new OnedriveContactAPIService(
+			'integration_onedrive',
+			$logger,
+			$cardDavBackend,
+			$apiService,
+			$this->createMock(AuditLogger::class),
+			$this->createMock(ILockingProvider::class),
+		);
+
+		$this->assertSame($expected + ['nbSkipped' => 0, 'nbFailed' => 1], $service->importContacts('alice'));
+		$method = $exists ? 'updateCard' : 'createCard';
+		$this->assertSame(["$method first", "$method third"], $saved);
+	}
+
+	public static function provideConnectionErrors(): array {
+		$request = new Request('GET', 'me/contacts/second/photo/$value');
+		$reset = new RequestException('cURL error 56: Connection reset by peer', $request);
+		$timeout = new ConnectException('cURL error 28: Operation timed out', $request);
+		return [
+			'new contacts, the connection breaks' => [false, ['nbAdded' => 2, 'nbUpdated' => 0], $reset],
+			'changed contacts, the connection breaks' => [true, ['nbAdded' => 0, 'nbUpdated' => 2], $reset],
+			'new contacts, no answer in time' => [false, ['nbAdded' => 2, 'nbUpdated' => 0], $timeout],
+			'changed contacts, no answer in time' => [true, ['nbAdded' => 0, 'nbUpdated' => 2], $timeout],
+		];
+	}
+
+	public function testAnErrorOfNextcloudStillEndsTheImport(): void {
+		$apiService = $this->createMock(OnedriveAPIService::class);
+		$apiService->method('request')->willReturn(['value' => [['id' => 'first', 'displayName' => 'first']]]);
+		$cardDavBackend = $this->createMock(CardDavBackend::class);
+		$cardDavBackend->method('createAddressBook')->willReturn(1);
+		$cardDavBackend->method('getCard')->willThrowException(new \RuntimeException('The database is gone'));
+		$service = new OnedriveContactAPIService(
+			'integration_onedrive',
+			$this->createMock(LoggerInterface::class),
+			$cardDavBackend,
+			$apiService,
+			$this->createMock(AuditLogger::class),
+			$this->createMock(ILockingProvider::class),
+		);
+
+		$this->expectExceptionMessage('The database is gone');
+		$service->importContacts('alice');
 	}
 }

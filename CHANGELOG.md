@@ -33,6 +33,7 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 - Import the contacts into an address book that was renamed after an earlier import, and a contact folder called "Outlook contacts"; the import failed
 - Do not save contacts twice when another contacts import is started before the first one is done
 - Import the photos of the contacts, they were left out
+- Go on with the contacts import when the connection breaks while a photo is loading, and do not save the contact without its photo; it counts as failed, and the next import tries it again
 - Write no warning to the log for each contact without a photo
 - Check the OAuth state when an account is connected, like the GitHub, Jira and Notion integrations
 

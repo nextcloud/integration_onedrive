@@ -204,7 +204,9 @@ class OnedriveAPIService {
 	}
 
 	/**
-	 * Make the HTTP request
+	 * Make the HTTP request. When the connection breaks in the middle of the answer, the exception goes to the caller,
+	 * for the photo of a contact also when there is no answer in time.
+	 *
 	 * @param string $userId
 	 * @param string $endPoint The path to reach in api.onedrive.com
 	 * @param array $params Query parameters (key/val pairs)
@@ -217,6 +219,7 @@ class OnedriveAPIService {
 		$this->checkTokenExpiration($userId);
 		$accessToken = $this->config->getUserValue($userId, Application::APP_ID, 'token');
 		$accessToken = $accessToken === '' ? '' : $this->crypto->decrypt($accessToken);
+		$isPhoto = str_ends_with($endPoint, '/photo/$value');
 		try {
 			$url = $this->getApiBaseUrl() . $endPoint;
 			$options = [
@@ -277,7 +280,7 @@ class OnedriveAPIService {
 		} catch (ServerException|ClientException $e) {
 			// a string, so that whoever reports this error does not have to read a stream
 			$body = (string)$e->getResponse()->getBody();
-			if ($e->getResponse()->getStatusCode() === Http::STATUS_NOT_FOUND && str_ends_with($endPoint, '/photo/$value')) {
+			if ($e->getResponse()->getStatusCode() === Http::STATUS_NOT_FOUND && $isPhoto) {
 				// most contacts have no photo
 				$this->logger->debug('OneDrive API error : ' . $body, ['app' => Application::APP_ID]);
 			} else {
@@ -285,6 +288,10 @@ class OnedriveAPIService {
 			}
 			return ['error' => $body];
 		} catch (ConnectException $e) {
+			if ($isPhoto) {
+				// not the same as a contact without a photo, see OnedriveContactAPIService::importFolder()
+				throw $e;
+			}
 			$this->logger->warning('OneDrive API connection error : ' . $e->getMessage(), ['app' => Application::APP_ID]);
 			return ['error' => $e->getMessage()];
 		}

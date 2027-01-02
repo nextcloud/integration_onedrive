@@ -123,6 +123,30 @@ class OnedriveAPIServiceTest extends TestCase {
 		$this->assertSame(['error' => 'the answer'], $this->apiService->request('user1', $endPoint, [], 'GET', false));
 	}
 
+	public function testNoConnectionIsAnErrorInTheAnswer(): void {
+		$this->client->method('get')->willThrowException(new ConnectException('Operation timed out', new Request('GET', 'me/contacts')));
+
+		$this->assertSame(['error' => 'Operation timed out'], $this->apiService->request('user1', 'me/contacts'));
+	}
+
+	public static function provideConnectionErrorsTheCallerHandles(): array {
+		$request = new Request('GET', 'https://graph.microsoft.com');
+		return [
+			'no answer in time for a photo' => ['me/contacts/contact1/photo/$value', new ConnectException('Operation timed out', $request)],
+			'the connection breaks at a photo' => ['me/contacts/contact1/photo/$value', new RequestException('Connection reset', $request)],
+			// the files import stops and tells the user, it does not leave the folder out
+			'the connection breaks at a list of files' => ['me/drive/root/children', new RequestException('Connection reset', $request)],
+		];
+	}
+
+	#[DataProvider('provideConnectionErrorsTheCallerHandles')]
+	public function testAConnectionErrorTheCallerHandlesIsThrown(string $endPoint, \Exception $error): void {
+		$this->client->method('get')->willThrowException($error);
+
+		$this->expectExceptionObject($error);
+		$this->apiService->request('user1', $endPoint, [], 'GET', false);
+	}
+
 	public function testFileRequestKeepsUrlsOutOfErrorsAndLogs(): void {
 		$url = 'https://my.example.org/download.aspx?tempauth=SECRETTOKEN&ApiVersion=2.0';
 		$this->client->method('get')->willReturnCallback(static function () use ($url) {
